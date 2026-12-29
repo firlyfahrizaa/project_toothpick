@@ -1,0 +1,38 @@
+# Rust
+/core/target/
+**/*.rs.bk
+
+# Android / Gradle
+/android/.gradle/
+/android/build/
+/android/app/build/
+/android/local.properties
+/android/.idea/
+*.iml
+*.apk
+*.aab
+*.keystore
+*.jks
+
+# Generated native libs & UniFFI bindings (rebuilt by scripts/build_rust.ps1)
+/android/app/src/main/jniLibs/
+/android/app/src/main/java/uniffi/
+
+# OS & IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.impeccable/config.local.json
+.impeccable/questions/
+.impeccable/mocks/
+.impeccable/review/
+
+# Local indexes, reference tools & secrets
+.codegraph/
+.projectmem/
+graphify-out/
+HyperDL-v1.3.18-b13180-Standalone/
+*.cookies
+cookies.txt
+.env
+.env.*

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Top minimalist T crossbar -->
+    <path
+        android:fillColor="#B8E1FF"
+        android:pathData="M36,33 H72 A3,3 0 0 1 75,36 A3,3 0 0 1 72,39 H36 A3,3 0 0 1 33,36 A3,3 0 0 1 36,33 Z" />
+    <!-- Tapered toothpick needle pointing downward -->
+    <path
+        android:fillColor="#7CC4FA"
+        android:pathData="M50.25,39 H57.75 L54,67.5 Z" />
+    <!-- Minimalist download base bar -->
+    <path
+        android:fillColor="#7CC4FA"
+        android:pathData="M37,71.5 H71 A2.75,2.75 0 0 1 73.75,74.25 A2.75,2.75 0 0 1 71,77 H37 A2.75,2.75 0 0 1 34.25,74.25 A2.75,2.75 0 0 1 37,71.5 Z" />
+</vector>
