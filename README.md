@@ -10,6 +10,7 @@
 [![Rust](https://img.shields.io/badge/Rust-Core%20%2B%20UniFFI%200.28-000000?logo=rust&logoColor=white)](core/)
 [![Kotlin](https://img.shields.io/badge/Kotlin-Jetpack%20Compose-7F52FF?logo=kotlin&logoColor=white)](android/)
 [![BitTorrent](https://img.shields.io/badge/BitTorrent-Strict%20No--Seed-1E88E5)](#features)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
 </div>
 
@@ -127,6 +128,10 @@ cd android
 - **100% On-Device**: No analytics, no telemetry, and no external extraction proxy servers for authenticated accounts.
 - **Encrypted Storage**: All saved social cookies are encrypted at rest with **Android Keystore AES-256-GCM**.
 - **Strict No-Seed**: BitTorrent downloads never upload or seed data to peers.
+
+## License
+
+This project is licensed under the **GNU General Public License v3.0** — see [LICENSE](LICENSE) for details.
 
 ---
 
