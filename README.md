@@ -103,7 +103,15 @@ cargo test --offline --manifest-path core/Cargo.toml
 ### 2. Build Rust Native Libraries & UniFFI Bindings
 
 ```powershell
+# Windows
 .\scripts\build_rust.ps1
+```
+
+```bash
+# Linux / macOS / Cloud
+./scripts/build_rust.sh
+# Or generate UniFFI Kotlin bindings without Android NDK:
+./scripts/build_rust.sh --bindings-only
 ```
 
 ### 3. Build Android Debug APK
