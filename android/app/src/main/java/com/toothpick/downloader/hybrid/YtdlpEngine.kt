@@ -95,6 +95,7 @@ data class YtdlpDownloadRequest(
     val playlistItemIndex: Int? = null,
     val cookiesFile: File? = null,
     val playerClientArg: String? = null,
+    val customHeaders: List<HttpHeader> = emptyList(),
 )
 
 class YtdlpEngine(private val appContext: Context) {
@@ -137,9 +138,10 @@ class YtdlpEngine(private val appContext: Context) {
                     lastMessage = "Ready (${ver ?: "bundled"})",
                 )
             }.onFailure { err ->
+                val detail = formatEngineError(err)
                 _state.value = _state.value.copy(
                     busy = false,
-                    lastMessage = "Init failed: ${err.message}",
+                    lastMessage = "Init failed: $detail",
                 )
             }
         }
@@ -168,10 +170,22 @@ class YtdlpEngine(private val appContext: Context) {
             )
             msg
         }.onFailure { err ->
+            val detail = formatEngineError(err)
             _state.value = _state.value.copy(
                 busy = false,
-                lastMessage = "Update failed: ${err.message}",
+                lastMessage = "Update failed: $detail",
             )
+        }
+    }
+
+    private fun formatEngineError(err: Throwable): String {
+        val msg = err.message?.trim().orEmpty()
+        val causeMsg = err.cause?.message?.trim().orEmpty()
+        return when {
+            msg.isNotBlank() && causeMsg.isNotBlank() && !msg.contains(causeMsg) -> "$msg ($causeMsg)"
+            msg.isNotBlank() -> msg
+            causeMsg.isNotBlank() -> causeMsg
+            else -> err.javaClass.simpleName
         }
     }
 
@@ -354,6 +368,14 @@ class YtdlpEngine(private val appContext: Context) {
                         addOption("--cookies", validCookies.absolutePath)
                     } else if (useClientOverride && !request.playerClientArg.isNullOrBlank()) {
                         addOption("--extractor-args", request.playerClientArg)
+                    }
+                    request.customHeaders.forEach { hdr ->
+                        when {
+                            hdr.name.equals("Referer", ignoreCase = true) && hdr.value.isNotBlank() ->
+                                addOption("--referer", hdr.value)
+                            hdr.name.equals("User-Agent", ignoreCase = true) && hdr.value.isNotBlank() ->
+                                addOption("--user-agent", hdr.value)
+                        }
                     }
 
                     if (request.option.isAudioOnly) {

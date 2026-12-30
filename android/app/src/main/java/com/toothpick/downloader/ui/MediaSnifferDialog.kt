@@ -1,6 +1,7 @@
 package com.toothpick.downloader.ui
 
 import android.annotation.SuppressLint
+import android.graphics.Bitmap
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -20,9 +21,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Radar
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -36,8 +40,10 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
@@ -52,27 +58,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import uniffi.toothpick_core.HttpHeader
-
-data class SniffedResource(
-    val url: String,
-    val label: String,
-    val isStreamPlaylist: Boolean,
-    val referer: String?,
-    val userAgent: String?,
-    val cookie: String?,
-) {
-    fun toHeaders(): List<HttpHeader> = buildList {
-        if (!referer.isNullOrBlank()) add(HttpHeader("Referer", referer))
-        if (!userAgent.isNullOrBlank()) add(HttpHeader("User-Agent", userAgent))
-        if (!cookie.isNullOrBlank()) add(HttpHeader("Cookie", cookie))
-    }
-}
-
-private val SNIFF_EXT_REGEX = Regex(
-    """\.(mp4|m3u8|mpd|webm|mkv|mov|mp3|m4a|aac|ogg|opus|flac|wav|pdf|zip|apk|7z|rar)(\?|$)""",
-    RegexOption.IGNORE_CASE,
-)
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicReference
 
 @SuppressLint("SetJavaScriptEnabled")
 @OptIn(ExperimentalMaterial3Api::class)
@@ -92,10 +79,26 @@ fun MediaSnifferDialog(
         )
     }
     var progress by remember { mutableIntStateOf(0) }
+    var canGoBack by remember { mutableStateOf(false) }
     var showSheet by remember { mutableStateOf(false) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     val sniffed = remember { mutableStateListOf<SniffedResource>() }
-    val seenUrls = remember { mutableSetOf<String>() }
+    val seenUrls = remember { Collections.synchronizedSet(mutableSetOf<String>()) }
+    val currentPageUrlRef = remember { AtomicReference(address) }
+    val currentPageTitleRef = remember { AtomicReference<String?>(null) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            runCatching {
+                webViewRef?.apply {
+                    stopLoading()
+                    onPause()
+                    destroy()
+                }
+            }
+            webViewRef = null
+        }
+    }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -111,6 +114,14 @@ fun MediaSnifferDialog(
                     },
                     title = { Text("Media Sniffer", maxLines = 1) },
                     actions = {
+                        if (canGoBack) {
+                            IconButton(onClick = { webViewRef?.goBack() }) {
+                                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
+                            }
+                        }
+                        IconButton(onClick = { webViewRef?.reload() }) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = "Reload")
+                        }
                         IconButton(onClick = { showSheet = true }) {
                             BadgedBox(
                                 badge = {
@@ -148,12 +159,16 @@ fun MediaSnifferDialog(
                     )
                     FilledTonalButton(
                         onClick = {
-                            val target = if (address.startsWith("http://") || address.startsWith("https://")) {
-                                address
-                            } else {
-                                "https://$address"
+                            val trimmed = address.trim()
+                            if (trimmed.isNotEmpty()) {
+                                val target = if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+                                    trimmed
+                                } else {
+                                    "https://$trimmed"
+                                }
+                                currentPageUrlRef.set(target)
+                                webViewRef?.loadUrl(target)
                             }
-                            webViewRef?.loadUrl(target)
                         },
                         modifier = Modifier.height(48.dp),
                     ) { Text("Go") }
@@ -176,48 +191,86 @@ fun MediaSnifferDialog(
                             settings.allowFileAccess = false
                             settings.allowContentAccess = false
                             settings.mediaPlaybackRequiresUserGesture = false
+                            settings.setSupportMultipleWindows(false)
                             val ua = settings.userAgentString
-                            CookieManager.getInstance().setAcceptCookie(true)
+                            val cookieManager = CookieManager.getInstance()
+                            cookieManager.setAcceptCookie(true)
+                            cookieManager.setAcceptThirdPartyCookies(this, true)
                             webViewClient = object : WebViewClient() {
+                                override fun shouldOverrideUrlLoading(
+                                    view: WebView?,
+                                    request: WebResourceRequest?,
+                                ): Boolean {
+                                    val target = request?.url?.toString()
+                                    return when (val action = SnifferUrlHelper.resolveNavigationOverride(target)) {
+                                        SnifferNavAction.Allow -> false
+                                        is SnifferNavAction.LoadFallback -> {
+                                            currentPageUrlRef.set(action.url)
+                                            post {
+                                                address = action.url
+                                                view?.loadUrl(action.url)
+                                            }
+                                            true
+                                        }
+                                        SnifferNavAction.Block -> true
+                                    }
+                                }
+
                                 override fun shouldInterceptRequest(
                                     view: WebView?,
                                     request: WebResourceRequest?,
                                 ): WebResourceResponse? {
                                     val reqUrl = request?.url?.toString() ?: return null
-                                    val match = SNIFF_EXT_REGEX.find(reqUrl)
-                                    val accept = request.requestHeaders["Accept"].orEmpty().lowercase()
-                                    val looksMedia = match != null ||
-                                        accept.contains("video/") ||
-                                        accept.contains("audio/") ||
-                                        reqUrl.contains(".m3u8", ignoreCase = true) ||
-                                        reqUrl.contains(".mpd", ignoreCase = true)
-                                    if (looksMedia && seenUrls.add(reqUrl)) {
-                                        val ext = match?.groupValues?.getOrNull(1)?.uppercase() ?: "MEDIA"
-                                        val isStream = ext == "M3U8" || ext == "MPD"
-                                        val ref = request.requestHeaders["Referer"]
-                                        val cookie = runCatching {
-                                            CookieManager.getInstance().getCookie(reqUrl)
-                                        }.getOrNull()
-                                        val item = SniffedResource(
-                                            url = reqUrl,
-                                            label = if (isStream) "$ext Stream" else "$ext Media",
-                                            isStreamPlaylist = isStream,
-                                            referer = ref,
-                                            userAgent = ua,
-                                            cookie = cookie,
-                                        )
+                                    val accept = request.requestHeaders["Accept"]
+                                    val ref = request.requestHeaders["Referer"]
+                                    val pageUrl = currentPageUrlRef.get()
+                                    val cookie = runCatching {
+                                        val reqCookie = cookieManager.getCookie(reqUrl)?.takeIf { it.isNotBlank() }
+                                        val pageCookie = pageUrl?.let { cookieManager.getCookie(it) }?.takeIf { it.isNotBlank() }
+                                        reqCookie ?: pageCookie
+                                    }.getOrNull()
+
+                                    val item = SnifferUrlHelper.inspectSniffedRequest(
+                                        rawUrl = reqUrl,
+                                        acceptHeader = accept,
+                                        pageTitle = currentPageTitleRef.get(),
+                                        pageUrl = pageUrl,
+                                        refererHeader = ref,
+                                        userAgent = ua,
+                                        cookie = cookie,
+                                    )
+                                    if (item != null && seenUrls.add(item.url)) {
                                         post { sniffed.add(0, item) }
                                     }
                                     return super.shouldInterceptRequest(view, request)
                                 }
 
+                                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                                    if (!url.isNullOrBlank() && (url.startsWith("http://") || url.startsWith("https://"))) {
+                                        currentPageUrlRef.set(url)
+                                        address = url
+                                    }
+                                    canGoBack = view?.canGoBack() == true
+                                }
+
                                 override fun onPageFinished(view: WebView?, url: String?) {
-                                    if (!url.isNullOrBlank()) address = url
+                                    if (!url.isNullOrBlank() && (url.startsWith("http://") || url.startsWith("https://"))) {
+                                        currentPageUrlRef.set(url)
+                                        address = url
+                                    }
+                                    view?.title?.takeIf { it.isNotBlank() }?.let { currentPageTitleRef.set(it) }
+                                    canGoBack = view?.canGoBack() == true
                                 }
                             }
                             webChromeClient = object : WebChromeClient() {
                                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
                                     progress = newProgress
+                                }
+
+                                override fun onReceivedTitle(view: WebView?, title: String?) {
+                                    if (!title.isNullOrBlank()) {
+                                        currentPageTitleRef.set(title)
+                                    }
                                 }
                             }
                             loadUrl(address)
@@ -236,11 +289,29 @@ fun MediaSnifferDialog(
                         .padding(bottom = 24.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Text(
-                        text = "Detected Media (${sniffed.size})",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Detected Media (${sniffed.size})",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        if (sniffed.isNotEmpty()) {
+                            TextButton(
+                                onClick = {
+                                    sniffed.clear()
+                                    seenUrls.clear()
+                                },
+                            ) {
+                                Icon(Icons.Rounded.DeleteSweep, contentDescription = null)
+                                Spacer(Modifier.width(4.dp))
+                                Text("Clear")
+                            }
+                        }
+                    }
                     if (sniffed.isEmpty()) {
                         Text(
                             text = "Play a video or open a page with media/files; detected streams appear here.",
@@ -251,7 +322,7 @@ fun MediaSnifferDialog(
                         LazyColumn(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height((sniffed.size.coerceAtMost(5) * 72).dp),
+                                .height((sniffed.size.coerceAtMost(5) * 76).dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             items(sniffed, key = { it.url }) { res ->
@@ -271,7 +342,7 @@ fun MediaSnifferDialog(
                                                 fontWeight = FontWeight.SemiBold,
                                             )
                                             Text(
-                                                text = res.url,
+                                                text = res.suggestedFilename ?: res.url,
                                                 style = MaterialTheme.typography.bodySmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                 maxLines = 1,
@@ -285,7 +356,7 @@ fun MediaSnifferDialog(
                                                 showSheet = false
                                             },
                                         ) {
-                                            Icon(Icons.Rounded.Download, contentDescription = null)
+                                            Icon(Icons.Rounded.Download, contentDescription = "Download")
                                         }
                                     }
                                 }

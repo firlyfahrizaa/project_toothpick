@@ -888,22 +888,34 @@ async fn download_single_stream(
         });
     }
 
-    let mut downloaded = if resp.status() == StatusCode::PARTIAL_CONTENT {
+    let resp_status = resp.status();
+    let resp_content_length = resp.content_length();
+    let resp_content_range_total = resp
+        .headers()
+        .get(CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_content_range_total);
+
+    let (mut downloaded, expected_total) = if resp_status == StatusCode::PARTIAL_CONTENT {
         let range = resp
             .headers()
             .get(CONTENT_RANGE)
             .and_then(|v| v.to_str().ok());
         if range.and_then(parse_content_range_start) != Some(resume_offset)
-            || (total_bytes.is_some() && range.and_then(parse_content_range_total) != total_bytes)
+            || (total_bytes.is_some() && resp_content_range_total != total_bytes)
         {
             return Err(EngineError::Network {
                 detail: "Invalid resume Content-Range".into(),
             });
         }
-        resume_offset
+        (resume_offset, resp_content_range_total.or(total_bytes))
     } else {
-        0
+        // Fresh 200 OK full response: trust the actual GET Content-Length (if uncompressed and known)
+        // rather than rejecting valid CDN responses whose HEAD/Range probe size differed.
+        (0u64, resp_content_length)
     };
+
+    let display_total = expected_total.or(total_bytes);
 
     let file = if downloaded > 0 {
         OpenOptions::new()
@@ -932,7 +944,7 @@ async fn download_single_stream(
         let next = tokio::select! {
             _ = cancel.cancelled() => {
                 let _ = writer.flush().await;
-                (callbacks.on_progress)(downloaded, total_bytes, 0, 0, None);
+                (callbacks.on_progress)(downloaded, display_total, 0, 0, None);
                 return Ok(downloaded);
             }
             c = stream.next() => c,
@@ -956,7 +968,7 @@ async fn download_single_stream(
         if now.duration_since(last_tick) >= Duration::from_millis(200) {
             let dt = now.duration_since(last_tick).as_secs_f64().max(0.001);
             let speed = (downloaded.saturating_sub(last_bytes) as f64 / dt) as u64;
-            (callbacks.on_progress)(downloaded, total_bytes, speed, 1, None);
+            (callbacks.on_progress)(downloaded, display_total, speed, 1, None);
             last_tick = now;
             last_bytes = downloaded;
         }
@@ -965,12 +977,22 @@ async fn download_single_stream(
     writer.flush().await.map_err(|e| EngineError::Io {
         detail: e.to_string(),
     })?;
-    if total_bytes.is_some_and(|expected| downloaded != expected) {
+    if let Some(expected) = expected_total {
+        if downloaded != expected {
+            return Err(EngineError::Network {
+                detail: format!(
+                    "Incomplete download ({} of {} bytes received)",
+                    downloaded, expected
+                ),
+            });
+        }
+    } else if downloaded == 0 && total_bytes.is_some_and(|expected| expected > 0) {
         return Err(EngineError::Network {
-            detail: "Response size differs from probe".into(),
+            detail: "Empty response from server".into(),
         });
     }
-    (callbacks.on_progress)(downloaded, total_bytes, 0, 0, None);
+    let final_total = expected_total.or(if downloaded > 0 { Some(downloaded) } else { total_bytes });
+    (callbacks.on_progress)(downloaded, final_total, 0, 0, None);
     Ok(downloaded)
 }
 
@@ -1010,5 +1032,50 @@ mod tests {
             parse_content_range_total("bytes 1024-2047/4096"),
             Some(4096)
         );
+    }
+
+    #[tokio::test]
+    async fn single_stream_accepts_complete_get_when_size_differs_from_probe() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = b"complete-video-payload-with-different-length";
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            sock.write_all(body).await.unwrap();
+            sock.shutdown().await.unwrap();
+        });
+
+        let client = build_http_client().unwrap();
+        let tmp = std::env::temp_dir().join(format!("tp_probe_diff_{}.bin", std::process::id()));
+        let got = download_single_stream(
+            client,
+            format!("http://{}/video.mp4", addr),
+            tmp.to_string_lossy().to_string(),
+            Some(999_999),
+            false,
+            Arc::new(HeaderMap::new()),
+            CancellationToken::new(),
+            Arc::new(DownloadCallbacks {
+                on_progress: Box::new(|_, _, _, _, _| {}),
+            }),
+        )
+        .await
+        .unwrap();
+
+        server.await.unwrap();
+        assert_eq!(got, body.len() as u64);
+        assert_eq!(tokio::fs::read(&tmp).await.unwrap(), body);
+        let _ = tokio::fs::remove_file(&tmp).await;
     }
 }

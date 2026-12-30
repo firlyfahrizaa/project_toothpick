@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.2.0)"
+        description: "Release tag (e.g. v0.3.0)"
         required: true
-        default: "v0.2.0"
+        default: "v0.3.0"
 
 permissions:
   contents: write
@@ -119,13 +119,13 @@ jobs:
             cat > release_notes.md <<EOF
           ## Toothpick ${TAG}
 
-          ### Highlights
-          - **New Needle Arrow App Icon** — Crisp ocean-blue radial adaptive VectorDrawable icon + Android 13+ Material You Monochrome support.
-          - **Settings Footer** — Added \`Made with ❤️ by firlyfahriza\` footer linking to [@firlyfahrizaa](https://github.com/firlyfahrizaa).
-          - **Mixed Carousel & Reels Extraction** — Accurate separation of photo/video/audio slides with individual download & preview; fixed Instagram/Facebook Reels falling back to cover photos.
-          - **In-App Preview + Live Quality Switch** — Media3 ExoPlayer DASH video+audio playback, live quality switching across all platforms, and responsive safe-area seekbar positioning.
-          - **Step-by-Step Error Guides** — Clear recovery steps with 1-tap Sign-In & auto-retry across all supported social platforms.
-          - **Lean & Fast Release Build** — Rust Core (\`opt-level = "z"\`, LTO, stripped) + R8 minification, resource shrinking, and pure \`arm64-v8a\` ABI.
+          ### Bug Fixes & Stability
+          - **Fixed Hybrid Engine (yt-dlp + FFmpeg) Crash in Release Build** — Preserved Apache Commons Compress, Commons IO, Jackson, and \`com.yausername\` classes under R8 minification so yt-dlp/FFmpeg initialization and updates work reliably in production release builds.
+          - **Fixed CDN Probe Size Mismatch Errors** — Rust single-stream downloader now validates against the actual \`GET\` response length instead of failing on CDNs whose \`HEAD\`/probe size differs.
+          - **Stabilized Media Sniffer** — Intercepts \`intent://\` and external app deep links (\`instagram://\`, \`fb://\`, \`tiktok://\`, etc.) to prevent \`net::ERR_UNKNOWN_URL_SCHEME\`, strips Meta/YouTube DASH byte-range chunks (\`bytestart\`/\`byteend\`) to download full videos cleanly, separates audio vs video tracks, generates readable filenames, and adds Back/Reload/Clear controls.
+
+          ### New Features
+          - **Auto Check Update Popup** — Automatically checks GitHub Releases on app launch and displays the full changelog with **Update Now** (auto-downloads & launches installer), **Later**, and **Don't show this today** options.
 
           ### Download & Checksum
           - **APK:** \`${APK_NAME}\` (${SIZE})

@@ -115,6 +115,7 @@ class DownloadRepository(private val appContext: Context) {
     val selectedAccountByPlatform: StateFlow<Map<String, String?>> = cookieJar.selectedAccountByPlatform
 
     private val hybridJobs = ConcurrentHashMap<String, Job>()
+    private val pendingUpdateIds = ConcurrentHashMap.newKeySet<String>()
     // Serialize each native export with removal, without blocking unrelated downloads or the UI.
     private val fileLocks = Array(32) { Mutex() }
     private fun fileLock(id: String) = fileLocks[id.hashCode() and 31]
@@ -369,6 +370,7 @@ class DownloadRepository(private val appContext: Context) {
         }
 
         if (event.status == DownloadStatus.COMPLETED) {
+            val isAppUpdate = pendingUpdateIds.remove(event.id)
             scope.launch {
                 fileLock(event.id).withLock {
                     val completed = runCatching { engine.getDownload(event.id) }.getOrNull() ?: return@withLock
@@ -377,11 +379,22 @@ class DownloadRepository(private val appContext: Context) {
                         appContext, event.id, File(completed.savePath), completed.filename,
                         completed.mimeType, completed.category,
                     )
-                    _messages.tryEmit(if (uri != null) "Saved ${completed.filename} to Downloads/Toothpick"
-                        else "Saved in Library only. Could not export ${completed.filename} to Downloads.")
+                    if (isAppUpdate) {
+                        val launched = AppUpdater.installApk(appContext, File(completed.savePath))
+                        _messages.tryEmit(
+                            if (launched) "Opening installer for ${completed.filename}"
+                            else "Update downloaded. Open ${completed.filename} in Library to install.",
+                        )
+                    } else {
+                        _messages.tryEmit(
+                            if (uri != null) "Saved ${completed.filename} to Downloads/Toothpick"
+                            else "Saved in Library only. Could not export ${completed.filename} to Downloads.",
+                        )
+                    }
                 }
             }
         } else if (event.status == DownloadStatus.FAILED && event.errorMessage != null) {
+            pendingUpdateIds.remove(event.id)
             _messages.tryEmit("Download failed: ${event.errorMessage}")
         }
     }
@@ -621,23 +634,29 @@ class DownloadRepository(private val appContext: Context) {
             val opt = YtdlpFormatOption(
                 id = "sniff_best",
                 label = res.label,
-                formatSelector = "bestvideo*+bestaudio/best",
-                category = MediaCategory.VIDEO,
+                formatSelector = if (res.isAudio) "bestaudio/best" else "bestvideo*+bestaudio/best",
+                category = if (res.isAudio) MediaCategory.AUDIO else MediaCategory.VIDEO,
+                isAudioOnly = res.isAudio,
             )
+            val cleanTitle = res.suggestedFilename
+                ?.substringBeforeLast('.')
+                ?.takeIf { it.isNotBlank() }
+                ?: "Sniffed Stream"
             val info = YtdlpMediaInfo(
                 sourceUrl = res.url,
                 platformLabel = "Web Stream",
-                title = "Sniffed Stream",
+                title = cleanTitle,
                 uploader = null,
                 durationSec = null,
                 isPlaylist = false,
                 playlistCount = 0,
                 hasSubtitles = false,
                 options = listOf(opt),
+                previewHeaders = res.toHeaders(),
             )
             enqueueYtdlp(info, opt, accountId = cookieJar.candidateAccountsForUrl(res.url).firstOrNull()?.id)
         } else {
-            enqueue(res.url, null, res.toHeaders())
+            enqueue(res.url, res.suggestedFilename, res.toHeaders())
         }
     }
 
@@ -681,13 +700,41 @@ class DownloadRepository(private val appContext: Context) {
 
     suspend fun checkAppUpdate(): Result<ReleaseInfo> = AppUpdater.checkLatestRelease(appContext)
 
+    suspend fun checkAutoUpdateIfAllowed(): ReleaseInfo? {
+        val today = AppUpdater.todayDateKey()
+        if (AppUpdater.isDismissedToday(appContext, today)) return null
+        val rel = AppUpdater.checkLatestRelease(appContext).getOrNull() ?: return null
+        return rel.takeIf { AppUpdater.shouldShowAutoUpdatePrompt(null, today, it) }
+    }
+
+    fun dismissUpdateForToday() {
+        AppUpdater.dismissForToday(appContext)
+    }
+
     fun downloadAppUpdate(release: ReleaseInfo) {
         val apkUrl = release.apkUrl
         if (apkUrl.isNullOrBlank()) {
             _messages.tryEmit("No APK asset attached to ${release.tagName}")
             return
         }
-        enqueue(apkUrl, release.apkName ?: "Toothpick-${release.tagName}.apk")
+        val filename = release.apkName ?: "Toothpick-${release.tagName}.apk"
+        scope.launch {
+            runCatching {
+                engine.enqueueWithHeaders(
+                    url = apkUrl,
+                    filenameOverride = filename,
+                    saveDir = stagingDir.absolutePath,
+                    headers = emptyList(),
+                )
+            }.onSuccess { item ->
+                pendingUpdateIds.add(item.id)
+                refreshList()
+                DownloadForegroundService.start(appContext)
+                _messages.tryEmit("Downloading update ${release.tagName}...")
+            }.onFailure { err ->
+                _messages.tryEmit(err.message ?: "Could not start update download")
+            }
+        }
     }
 
     fun initializeYtdlp() {
@@ -768,6 +815,10 @@ class DownloadRepository(private val appContext: Context) {
                     allowPlaylist = allowPlaylist,
                     cookiesFile = file,
                     playerClientArg = info.playerClientArg,
+                    customHeaders = info.previewHeaders.filter {
+                        it.name.equals("Referer", ignoreCase = true) ||
+                            it.name.equals("User-Agent", ignoreCase = true)
+                    },
                 )
                 ytdlpEngine.download(req, outputDir) { prog ->
                     _ytdlpDownloads.update { list ->

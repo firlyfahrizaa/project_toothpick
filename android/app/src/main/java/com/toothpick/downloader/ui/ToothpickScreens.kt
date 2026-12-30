@@ -139,10 +139,12 @@ fun ToothpickAppUi(
     sharedUrl: String?,
     onSharedUrlConsumed: () -> Unit,
 ) {
+    val context = LocalContext.current
     val downloads by repository.downloads.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
     val appScope = rememberCoroutineScope()
     var currentTab by rememberSaveable { mutableStateOf(TopTab.GRAB) }
+    var pendingUpdateRelease by remember { mutableStateOf<ReleaseInfo?>(null) }
 
     LaunchedEffect(sharedUrl) {
         if (!sharedUrl.isNullOrBlank()) {
@@ -156,6 +158,31 @@ fun ToothpickAppUi(
         repository.messages.collect { msg ->
             snackbarHostState.showSnackbar(msg)
         }
+    }
+
+    LaunchedEffect(Unit) {
+        repository.checkAutoUpdateIfAllowed()?.let { rel ->
+            pendingUpdateRelease = rel
+        }
+    }
+
+    pendingUpdateRelease?.let { rel ->
+        UpdatePromptDialog(
+            currentVersion = AppUpdater.currentVersionName(context),
+            release = rel,
+            onUpdateNow = {
+                pendingUpdateRelease = null
+                repository.downloadAppUpdate(rel)
+                currentTab = TopTab.QUEUE
+            },
+            onLater = {
+                pendingUpdateRelease = null
+            },
+            onDontShowToday = {
+                repository.dismissUpdateForToday()
+                pendingUpdateRelease = null
+            },
+        )
     }
 
     val activeCount = downloads.count {
@@ -1675,6 +1702,7 @@ private fun SettingsScreen(repository: DownloadRepository) {
     var activeLoginPlatform by remember { mutableStateOf<LoginPlatform?>(null) }
     var checkingUpdate by remember { mutableStateOf(false) }
     var releaseInfo by remember { mutableStateOf<ReleaseInfo?>(null) }
+    var showManualUpdateDialog by remember { mutableStateOf(false) }
     var updateMessage by remember { mutableStateOf<String?>(null) }
 
     val importCookieLauncher = rememberLauncherForActivityResult(
@@ -1940,9 +1968,9 @@ private fun SettingsScreen(repository: DownloadRepository) {
                         val rel = releaseInfo
                         if (rel != null && rel.isNewer && !rel.apkUrl.isNullOrBlank()) {
                             Button(
-                                onClick = { repository.downloadAppUpdate(rel) },
+                                onClick = { showManualUpdateDialog = true },
                                 modifier = Modifier.height(48.dp),
-                            ) { Text("Download ${rel.tagName}") }
+                            ) { Text("Update ${rel.tagName}") }
                         }
                     }
                 }
@@ -2014,6 +2042,24 @@ private fun SettingsScreen(repository: DownloadRepository) {
             },
             onDismiss = { activeLoginPlatform = null },
         )
+    }
+
+    if (showManualUpdateDialog) {
+        releaseInfo?.let { rel ->
+            UpdatePromptDialog(
+                currentVersion = AppUpdater.currentVersionName(context),
+                release = rel,
+                onUpdateNow = {
+                    showManualUpdateDialog = false
+                    repository.downloadAppUpdate(rel)
+                },
+                onLater = { showManualUpdateDialog = false },
+                onDontShowToday = {
+                    repository.dismissUpdateForToday()
+                    showManualUpdateDialog = false
+                },
+            )
+        }
     }
 }
 
