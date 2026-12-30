@@ -16,7 +16,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
 import org.json.JSONObject
 import uniffi.toothpick_core.HttpHeader
 import uniffi.toothpick_core.MediaCategory
@@ -82,6 +85,7 @@ data class YtdlpDownloadRequest(
 
 class YtdlpEngine(private val appContext: Context) {
 
+    private val processes = ConcurrentHashMap<String, Process>()
     private val initMutex = Mutex()
     private val updateMutex = Mutex()
     private val _state = MutableStateFlow(YtdlpPluginState())
@@ -357,6 +361,7 @@ class YtdlpEngine(private val appContext: Context) {
 
             try {
                 // Default client (uses bundled QuickJS + latest yt-dlp) avoids android_vr 403s
+                currentCoroutineContext().ensureActive()
                 YoutubeDL.getInstance().execute(buildRequest(useClientOverride = false), request.id) { progress, _, line ->
                     emitProgress(progress, line)
                 }
@@ -365,15 +370,18 @@ class YtdlpEngine(private val appContext: Context) {
                 val looks403OrFormat = msg.contains("403", ignoreCase = true) ||
                     msg.contains("Forbidden", ignoreCase = true) ||
                     msg.contains("Requested format is not available", ignoreCase = true)
+                currentCoroutineContext().ensureActive()
                 if (looks403OrFormat) {
                     // Ensure yt-dlp binary is updated from bundled 2025.11.12 to latest, then retry
                     refreshBinaryIfOutdated(force = true)
                     try {
+                        currentCoroutineContext().ensureActive()
                         YoutubeDL.getInstance().execute(buildRequest(useClientOverride = false), request.id) { progress, _, line ->
                             emitProgress(progress, line)
                         }
                     } catch (_: Throwable) {
                         // Final fallback with explicit android_vr client
+                        currentCoroutineContext().ensureActive()
                         YoutubeDL.getInstance().execute(buildRequest(useClientOverride = true), request.id) { progress, _, line ->
                             emitProgress(progress, line)
                         }
@@ -443,6 +451,7 @@ class YtdlpEngine(private val appContext: Context) {
     }
 
     fun cancel(processId: String): Boolean {
+        processes[processId]?.let { it.destroyForcibly(); return true }
         return runCatching { YoutubeDL.getInstance().destroyProcessById(processId) }.getOrDefault(false)
     }
 
@@ -695,7 +704,7 @@ class YtdlpEngine(private val appContext: Context) {
                 val clipFile = if (!clipUrl.isNullOrBlank()) {
                     val target = File(workDir, "clip_${idx.toString().padStart(3, '0')}.mp4")
                     runCatching {
-                        downloadedTotal += downloadTempAsset(clipUrl, reqHeaders, target)
+                        downloadedTotal += downloadTempAsset(clipUrl, publicHeaders(reqHeaders), target)
                         target.takeIf { isValidMediaFile(it, minBytes = 4096L) }
                     }.getOrNull()
                 } else {
@@ -769,7 +778,7 @@ class YtdlpEngine(private val appContext: Context) {
                             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22", "-g", "30", "-pix_fmt", "yuv420p",
                             segOut.absolutePath,
                         )
-                        val loopRes = runFfmpeg(loopCmd, ldPaths)
+                        val loopRes = runFfmpeg(jobId, loopCmd, ldPaths)
                         if (loopRes.first == 0 && segOut.exists() && segOut.length() > 0L) {
                             renderedFromClip = true
                         } else {
@@ -785,7 +794,7 @@ class YtdlpEngine(private val appContext: Context) {
                             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22", "-g", "30", "-pix_fmt", "yuv420p",
                             cycleFile.absolutePath,
                         )
-                        val cycleRes = runFfmpeg(cycleCmd, ldPaths)
+                        val cycleRes = runFfmpeg(jobId, cycleCmd, ldPaths)
                         if (cycleRes.first == 0 && cycleFile.exists() && cycleFile.length() > 0L) {
                             val loopCmd = listOf(
                                 ffmpegBin.absolutePath, "-y",
@@ -796,7 +805,7 @@ class YtdlpEngine(private val appContext: Context) {
                                 "-c:v", "copy",
                                 segOut.absolutePath,
                             )
-                            val loopRes = runFfmpeg(loopCmd, ldPaths)
+                            val loopRes = runFfmpeg(jobId, loopCmd, ldPaths)
                             if (loopRes.first == 0 && segOut.exists() && segOut.length() > 0L) {
                                 renderedFromClip = true
                             } else {
@@ -822,7 +831,7 @@ class YtdlpEngine(private val appContext: Context) {
                         "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22", "-g", "30", "-pix_fmt", "yuv420p",
                         segOut.absolutePath,
                     )
-                    val (code, tail) = runFfmpeg(photoCmd, ldPaths)
+                    val (code, tail) = runFfmpeg(jobId, photoCmd, ldPaths)
                     if (code != 0 || !segOut.exists() || segOut.length() == 0L) {
                         throw IllegalStateException("FFmpeg slide render failed (code $code): $tail")
                     }
@@ -865,7 +874,7 @@ class YtdlpEngine(private val appContext: Context) {
             }
             muxCmd.addAll(listOf("-t", dur.toString(), "-movflags", "+faststart", outFile.absolutePath))
 
-            val (muxCode, muxTail) = runFfmpeg(muxCmd, ldPaths)
+            val (muxCode, muxTail) = runFfmpeg(jobId, muxCmd, ldPaths)
             if (muxCode != 0 || !outFile.exists() || outFile.length() == 0L) {
                 outFile.delete()
                 throw IllegalStateException("FFmpeg mux failed (code $muxCode): $muxTail")
@@ -910,7 +919,7 @@ class YtdlpEngine(private val appContext: Context) {
                 "-movflags", "+faststart",
                 outFile.absolutePath,
             )
-            val (code, tail) = runFfmpeg(cmd, ldPaths)
+            val (code, tail) = runFfmpeg(jobId, cmd, ldPaths)
             if (code != 0 || !outFile.exists() || outFile.length() == 0L) {
                 outFile.delete()
                 throw IllegalStateException("FFmpeg mute failed (code $code): $tail")
@@ -921,13 +930,28 @@ class YtdlpEngine(private val appContext: Context) {
         }
     }
 
-    private fun runFfmpeg(cmd: List<String>, ldPaths: String): Pair<Int, String> {
+    private suspend fun runFfmpeg(jobId: String, cmd: List<String>, ldPaths: String): Pair<Int, String> {
+        val context = currentCoroutineContext()
+        context.ensureActive()
         val pb = ProcessBuilder(cmd).redirectErrorStream(true)
         pb.environment()["LD_LIBRARY_PATH"] = ldPaths
         val proc = pb.start()
-        val tail = proc.inputStream.bufferedReader().readLines().takeLast(6).joinToString(" | ")
-        val code = proc.waitFor()
-        return code to tail
+        processes[jobId] = proc
+        return try {
+            context.ensureActive()
+            val tail = ArrayDeque<String>()
+            proc.inputStream.bufferedReader().useLines { lines ->
+                lines.forEach { line ->
+                    context.ensureActive()
+                    if (tail.size == 6) tail.removeFirst()
+                    tail.addLast(line)
+                }
+            }
+            proc.waitFor() to tail.joinToString(" | ")
+        } finally {
+            processes.remove(jobId, proc)
+            if (proc.isAlive) proc.destroyForcibly()
+        }
     }
 
     private fun isValidMediaFile(file: File, minBytes: Long): Boolean {
@@ -962,29 +986,52 @@ class YtdlpEngine(private val appContext: Context) {
         }
     }
 
-    private fun downloadTempAsset(rawUrl: String, headers: List<HttpHeader>, dest: File): Long {
-        val conn = (URL(rawUrl).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 10_000
-            readTimeout = 15_000
-            instanceFollowRedirects = true
-            setRequestProperty(
-                "User-Agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
-            )
-            headers.forEach { setRequestProperty(it.name, it.value) }
-        }
-        return try {
-            if (conn.responseCode !in 200..299) {
-                throw IllegalStateException("HTTP ${conn.responseCode} downloading asset")
+    private fun publicHeaders(headers: List<HttpHeader>) = headers.filter {
+        it.name.lowercase() in setOf("user-agent", "accept", "accept-language", "referer", "origin")
+    }
+
+    private suspend fun downloadTempAsset(rawUrl: String, headers: List<HttpHeader>, dest: File): Long {
+        val context = currentCoroutineContext()
+        var url = URL(rawUrl)
+        for (hop in 0..5) {
+            context.ensureActive()
+            require(url.protocol == "https" || url.protocol == "http")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                connectTimeout = 10_000
+                readTimeout = 15_000
+                instanceFollowRedirects = false
+                setRequestProperty(
+                    "User-Agent",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+                )
+                val allowed = if (hop == 0 && url.protocol == "https") headers else publicHeaders(headers)
+                allowed.forEach { setRequestProperty(it.name, it.value) }
             }
-            conn.inputStream.use { input ->
-                dest.outputStream().use { out ->
-                    input.copyTo(out)
+            try {
+                val status = conn.responseCode
+                if (status in listOf(301, 302, 303, 307, 308)) {
+                    val next = URL(url, conn.getHeaderField("Location") ?: error("Missing redirect URL"))
+                    check(url.protocol != "https" || next.protocol == "https") { "Insecure redirect" }
+                    url = next
+                    continue
                 }
+                check(status in 200..299) { "HTTP $status downloading asset" }
+                conn.inputStream.use { input ->
+                    dest.outputStream().use { out ->
+                        val buffer = ByteArray(64 * 1024)
+                        while (true) {
+                            context.ensureActive()
+                            val count = input.read(buffer)
+                            if (count < 0) break
+                            out.write(buffer, 0, count)
+                        }
+                    }
+                }
+                return dest.length()
+            } finally {
+                conn.disconnect()
             }
-            dest.length()
-        } finally {
-            conn.disconnect()
         }
+        error("Too many redirects")
     }
 }

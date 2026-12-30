@@ -15,7 +15,14 @@ import com.toothpick.downloader.storage.MediaStoreExporter
 import com.toothpick.downloader.ui.SniffedResource
 import com.toothpick.downloader.update.AppUpdater
 import com.toothpick.downloader.update.ReleaseInfo
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -96,6 +103,12 @@ class DownloadRepository(private val appContext: Context) {
     val savedCookiePlatforms: StateFlow<Set<String>> = cookieJar.savedPlatforms
     val savedAccounts: StateFlow<List<StoredAccount>> = cookieJar.accounts
     val selectedAccountByPlatform: StateFlow<Map<String, String?>> = cookieJar.selectedAccountByPlatform
+
+    private val hybridJobs = ConcurrentHashMap<String, Job>()
+    // Serialize each native export with removal, without blocking unrelated downloads or the UI.
+    private val fileLocks = Array(32) { Mutex() }
+    private fun fileLock(id: String) = fileLocks[id.hashCode() and 31]
+    private val refreshLock = Mutex()
 
     private val _rustDownloads = MutableStateFlow<List<DownloadItem>>(emptyList())
     private val _ytdlpDownloads = MutableStateFlow<List<DownloadItem>>(emptyList())
@@ -304,18 +317,15 @@ class DownloadRepository(private val appContext: Context) {
 
         if (event.status == DownloadStatus.COMPLETED) {
             scope.launch {
-                val completed = runCatching { engine.getDownload(event.id) }.getOrNull()
-                if (completed != null) {
+                fileLock(event.id).withLock {
+                    val completed = runCatching { engine.getDownload(event.id) }.getOrNull() ?: return@withLock
+                    if (completed.status != DownloadStatus.COMPLETED) return@withLock
                     val uri = MediaStoreExporter.exportToPublicDownloads(
-                        context = appContext,
-                        sourceFile = File(completed.savePath),
-                        filename = completed.filename,
-                        mimeType = completed.mimeType,
-                        category = completed.category,
+                        appContext, event.id, File(completed.savePath), completed.filename,
+                        completed.mimeType, completed.category,
                     )
-                    if (uri != null) {
-                        _messages.tryEmit("Saved ${completed.filename} to Downloads/Toothpick")
-                    }
+                    _messages.tryEmit(if (uri != null) "Saved ${completed.filename} to Downloads/Toothpick"
+                        else "Saved in Library only. Could not export ${completed.filename} to Downloads.")
                 }
             }
         } else if (event.status == DownloadStatus.FAILED && event.errorMessage != null) {
@@ -325,8 +335,10 @@ class DownloadRepository(private val appContext: Context) {
 
     fun refreshList() {
         scope.launch {
-            runCatching { engine.listDownloads() }
-                .onSuccess { _rustDownloads.value = it }
+            refreshLock.withLock {
+                runCatching { engine.listDownloads() }
+                    .onSuccess { _rustDownloads.value = it }
+            }
         }
     }
 
@@ -637,7 +649,7 @@ class DownloadRepository(private val appContext: Context) {
             filename = if (!option.isAudioOnly && !includeAudio) "${info.title} (Muted)" else info.title,
             mimeType = if (effectiveOption.isAudioOnly) "audio/mpeg" else "video/mp4",
             category = effectiveOption.category,
-            savePath = ytdlpDir.absolutePath,
+            savePath = File(ytdlpDir, jobId).absolutePath,
             status = DownloadStatus.DOWNLOADING,
             downloadedBytes = 0uL,
             totalBytes = effectiveOption.estimatedSizeBytes?.takeIf { it > 0L }?.toULong(),
@@ -651,9 +663,9 @@ class DownloadRepository(private val appContext: Context) {
         DownloadForegroundService.start(appContext)
         _messages.tryEmit("Started: ${effectiveOption.label}")
 
-        scope.launch {
+        launchHybrid(initialItem) { outputDir ->
             val selected = accountId ?: cookieJar.candidateAccountsForUrl(info.sourceUrl).firstOrNull()?.id
-            val result = cookieJar.withTemporaryCookies(selected) { file ->
+            cookieJar.withTemporaryCookies(selected) { file ->
                 val req = YtdlpDownloadRequest(
                     id = jobId,
                     url = info.sourceUrl,
@@ -664,10 +676,10 @@ class DownloadRepository(private val appContext: Context) {
                     cookiesFile = file,
                     playerClientArg = info.playerClientArg,
                 )
-                ytdlpEngine.download(req, ytdlpDir) { prog ->
+                ytdlpEngine.download(req, outputDir) { prog ->
                     _ytdlpDownloads.update { list ->
                         list.map { item ->
-                            if (item.id == jobId) {
+                            if (item.id == jobId && item.status == DownloadStatus.DOWNLOADING) {
                                 val newDl = prog.downloadedBytes.takeIf { it > 0L }?.toULong() ?: item.downloadedBytes
                                 val newTotal = if (prog.totalBytes > 0L) {
                                     maxOf(item.totalBytes ?: 0uL, prog.totalBytes.toULong())
@@ -687,68 +699,6 @@ class DownloadRepository(private val appContext: Context) {
                         }
                     }
                 }
-            }
-
-            result.onSuccess { files ->
-                val primary = files.firstOrNull()
-                if (primary != null) {
-                    files.forEach { f ->
-                        MediaStoreExporter.exportToPublicDownloads(
-                            context = appContext,
-                            sourceFile = f,
-                            filename = f.name,
-                            mimeType = if (option.isAudioOnly) "audio/*" else "video/mp4",
-                            category = option.category,
-                        )
-                    }
-                    _ytdlpDownloads.update { list ->
-                        list.map { item ->
-                            if (item.id == jobId) {
-                                item.copy(
-                                    filename = primary.name,
-                                    savePath = primary.absolutePath,
-                                    status = DownloadStatus.COMPLETED,
-                                    downloadedBytes = primary.length().toULong(),
-                                    totalBytes = primary.length().toULong(),
-                                    activeSegments = 0u,
-                                    updatedAtMs = System.currentTimeMillis(),
-                                )
-                            } else {
-                                item
-                            }
-                        }
-                    }
-                    _messages.tryEmit("Saved ${files.size} file(s) to Downloads/Toothpick")
-                } else {
-                    _ytdlpDownloads.update { list ->
-                        list.map { item ->
-                            if (item.id == jobId) {
-                                item.copy(
-                                    status = DownloadStatus.FAILED,
-                                    errorMessage = "No output file produced",
-                                    activeSegments = 0u,
-                                )
-                            } else {
-                                item
-                            }
-                        }
-                    }
-                }
-            }.onFailure { err ->
-                _ytdlpDownloads.update { list ->
-                    list.map { item ->
-                        if (item.id == jobId) {
-                            item.copy(
-                                status = DownloadStatus.FAILED,
-                                errorMessage = err.message ?: "yt-dlp failed",
-                                activeSegments = 0u,
-                            )
-                        } else {
-                            item
-                        }
-                    }
-                }
-                _messages.tryEmit("yt-dlp failed: ${err.message}")
             }
         }
     }
@@ -772,7 +722,7 @@ class DownloadRepository(private val appContext: Context) {
             filename = displayName,
             mimeType = "video/mp4",
             category = MediaCategory.VIDEO,
-            savePath = ytdlpDir.absolutePath,
+            savePath = File(ytdlpDir, jobId).absolutePath,
             status = DownloadStatus.DOWNLOADING,
             downloadedBytes = 0uL,
             totalBytes = null,
@@ -786,19 +736,19 @@ class DownloadRepository(private val appContext: Context) {
         DownloadForegroundService.start(appContext)
         _messages.tryEmit("Rendering Live Photo (${dur}s)...")
 
-        scope.launch {
-            val res = ytdlpEngine.renderLivePhotoVideo(
+        launchHybrid(initialItem) { outputDir ->
+            ytdlpEngine.renderLivePhotoVideo(
                 jobId = jobId,
                 title = title,
                 photos = photos.map { it.url to assetHeaders(it) },
                 audio = audio?.let { it.url to assetHeaders(it) },
                 durationSec = dur,
-                outputDir = ytdlpDir,
+                outputDir = outputDir,
                 loopContinuous = loopContinuous,
             ) { dl, total ->
                 _ytdlpDownloads.update { list ->
                     list.map { item ->
-                        if (item.id == jobId) {
+                        if (item.id == jobId && item.status == DownloadStatus.DOWNLOADING) {
                             item.copy(
                                 downloadedBytes = dl.toULong(),
                                 totalBytes = total.takeIf { it > 0L }?.toULong(),
@@ -809,49 +759,7 @@ class DownloadRepository(private val appContext: Context) {
                         }
                     }
                 }
-            }
-            res.onSuccess { outFile ->
-                MediaStoreExporter.exportToPublicDownloads(
-                    context = appContext,
-                    sourceFile = outFile,
-                    filename = outFile.name,
-                    mimeType = "video/mp4",
-                    category = MediaCategory.VIDEO,
-                )
-                _ytdlpDownloads.update { list ->
-                    list.map { item ->
-                        if (item.id == jobId) {
-                            item.copy(
-                                filename = outFile.name,
-                                savePath = outFile.absolutePath,
-                                status = DownloadStatus.COMPLETED,
-                                downloadedBytes = outFile.length().toULong(),
-                                totalBytes = outFile.length().toULong(),
-                                activeSegments = 0u,
-                                updatedAtMs = System.currentTimeMillis(),
-                            )
-                        } else {
-                            item
-                        }
-                    }
-                }
-                _messages.tryEmit("Saved ${outFile.name} to Downloads/Toothpick")
-            }.onFailure { err ->
-                _ytdlpDownloads.update { list ->
-                    list.map { item ->
-                        if (item.id == jobId) {
-                            item.copy(
-                                status = DownloadStatus.FAILED,
-                                errorMessage = err.message ?: "Live Photo render failed",
-                                activeSegments = 0u,
-                            )
-                        } else {
-                            item
-                        }
-                    }
-                }
-                _messages.tryEmit("Live Photo failed: ${err.message}")
-            }
+            }.map { listOf(it) }
         }
     }
 
@@ -907,7 +815,7 @@ class DownloadRepository(private val appContext: Context) {
             filename = displayName,
             mimeType = "video/mp4",
             category = MediaCategory.VIDEO,
-            savePath = ytdlpDir.absolutePath,
+            savePath = File(ytdlpDir, jobId).absolutePath,
             status = DownloadStatus.DOWNLOADING,
             downloadedBytes = 0uL,
             totalBytes = null,
@@ -919,17 +827,17 @@ class DownloadRepository(private val appContext: Context) {
         )
         _ytdlpDownloads.update { listOf(initialItem) + it }
         DownloadForegroundService.start(appContext)
-        scope.launch {
-            val res = ytdlpEngine.downloadVideoMuted(
+        launchHybrid(initialItem) { outputDir ->
+            ytdlpEngine.downloadVideoMuted(
                 jobId = jobId,
                 filename = asset.filename,
                 url = asset.url,
                 headers = headers,
-                outputDir = ytdlpDir,
+                outputDir = outputDir,
             ) { dl, total ->
                 _ytdlpDownloads.update { list ->
                     list.map { item ->
-                        if (item.id == jobId) {
+                        if (item.id == jobId && item.status == DownloadStatus.DOWNLOADING) {
                             item.copy(
                                 downloadedBytes = dl.toULong(),
                                 totalBytes = total.takeIf { it > 0L }?.toULong(),
@@ -940,50 +848,7 @@ class DownloadRepository(private val appContext: Context) {
                         }
                     }
                 }
-            }
-            res.onSuccess { outFile ->
-                MediaStoreExporter.exportToPublicDownloads(
-                    context = appContext,
-                    sourceFile = outFile,
-                    filename = outFile.name,
-                    mimeType = "video/mp4",
-                    category = MediaCategory.VIDEO,
-                )
-                val sz = outFile.length().toULong()
-                _ytdlpDownloads.update { list ->
-                    list.map { item ->
-                        if (item.id == jobId) {
-                            item.copy(
-                                filename = outFile.name,
-                                savePath = outFile.absolutePath,
-                                status = DownloadStatus.COMPLETED,
-                                downloadedBytes = sz,
-                                totalBytes = sz,
-                                speedBps = 0uL,
-                                updatedAtMs = System.currentTimeMillis(),
-                            )
-                        } else {
-                            item
-                        }
-                    }
-                }
-                _messages.tryEmit("Saved muted video: ${outFile.name}")
-            }.onFailure { err ->
-                _ytdlpDownloads.update { list ->
-                    list.map { item ->
-                        if (item.id == jobId) {
-                            item.copy(
-                                status = DownloadStatus.FAILED,
-                                errorMessage = err.message ?: "Mute failed",
-                                updatedAtMs = System.currentTimeMillis(),
-                            )
-                        } else {
-                            item
-                        }
-                    }
-                }
-                _messages.tryEmit("Muted video failed: ${err.message}")
-            }
+            }.map { listOf(it) }
         }
     }
 
@@ -1070,18 +935,65 @@ class DownloadRepository(private val appContext: Context) {
         } ?: items.firstOrNull()
     }
 
-    private fun isLocalManagedId(id: String): Boolean =
+    fun isLocalManagedId(id: String): Boolean =
         id.startsWith("ytdlp_") || id.startsWith("livephoto_")
 
-    fun pause(id: String) {
-        if (isLocalManagedId(id)) {
-            ytdlpEngine.cancel(id)
-            _ytdlpDownloads.update { list ->
-                list.map { if (it.id == id) it.copy(status = DownloadStatus.CANCELLED, activeSegments = 0u) else it }
+    private fun launchHybrid(initial: DownloadItem, work: suspend (File) -> Result<List<File>>) {
+        val id = initial.id
+        val dir = File(ytdlpDir, id)
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val files = work(dir).getOrThrow().filter { it.isFile && it.length() > 0 }
+                ensureActive()
+                val primary = files.firstOrNull() ?: error("No output file produced")
+                val exported = files.count { file ->
+                    ensureActive()
+                    MediaStoreExporter.exportToPublicDownloads(
+                        appContext, id, file, file.name, initial.mimeType, initial.category,
+                    ) != null
+                }
+                ensureActive()
+                val bytes = primary.length().toULong()
+                finishHybrid(id, DownloadStatus.COMPLETED) {
+                    it.copy(filename = primary.name, savePath = primary.absolutePath,
+                        downloadedBytes = bytes, totalBytes = bytes)
+                }
+                _messages.tryEmit(if (exported == files.size) "Saved $exported file(s) to Downloads/Toothpick"
+                    else "Saved in Library. Exported $exported of ${files.size} file(s) to Downloads.")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                ensureActive()
+                finishHybrid(id, DownloadStatus.FAILED) { it.copy(errorMessage = e.message ?: "Download failed") }
+                _messages.tryEmit("Download failed: ${e.message}")
             }
-            return
         }
-        scope.launch { runCatching { engine.pause(id) } }
+        hybridJobs[id] = job
+        job.invokeOnCompletion { hybridJobs.remove(id, job) }
+        job.start()
+    }
+
+    private fun finishHybrid(id: String, status: DownloadStatus, transform: (DownloadItem) -> DownloadItem) {
+        _ytdlpDownloads.update { list ->
+            list.map { item ->
+                if (item.id == id && item.status == DownloadStatus.DOWNLOADING) {
+                    transform(item).copy(status = status, speedBps = 0uL, activeSegments = 0u,
+                        updatedAtMs = System.currentTimeMillis())
+                } else item
+            }
+        }
+    }
+
+    private fun stopHybrid(id: String): Job? {
+        val job = hybridJobs[id] ?: return null
+        job.cancel()
+        scope.launch { ytdlpEngine.cancel(id) }
+        return job
+    }
+
+    fun pause(id: String) {
+        if (isLocalManagedId(id)) return
+        scope.launch { runCatching { engine.pause(id) }.onFailure { _messages.tryEmit("Could not pause download") } }
     }
 
     fun resume(id: String) {
@@ -1095,7 +1007,8 @@ class DownloadRepository(private val appContext: Context) {
 
     fun cancel(id: String) {
         if (isLocalManagedId(id)) {
-            pause(id)
+            finishHybrid(id, DownloadStatus.CANCELLED) { it }
+            stopHybrid(id)
             return
         }
         scope.launch {
@@ -1119,72 +1032,43 @@ class DownloadRepository(private val appContext: Context) {
     }
 
     fun commitPendingDelete(expected: PendingDelete? = null) {
-        var toCommit: PendingDelete? = null
-        _pendingDelete.update { cur ->
-            if (cur != null && (expected == null || cur == expected)) {
-                toCommit = cur
-                null
-            } else {
-                cur
-            }
-        }
-        val batch = toCommit ?: return
-        // Remove synchronously from in-memory lists first so items never flash back when _pendingDelete clears
-        val localTargets = _ytdlpDownloads.value.filter { it.id in batch.ids }
-        val rustTargets = _rustDownloads.value.filter { it.id in batch.ids }
-        _ytdlpDownloads.update { list -> list.filterNot { it.id in batch.ids } }
-        _rustDownloads.update { list -> list.filterNot { it.id in batch.ids } }
-
-        localTargets.forEach { target ->
-            ytdlpEngine.cancel(target.id)
-            if (batch.deleteFile) {
-                val f = File(target.savePath)
-                if (f.isFile) runCatching { f.delete() }
-                MediaStoreExporter.deleteExportedFile(appContext, target.filename, target.category)
-            }
-        }
-        val rustIds = batch.ids.filterNot { isLocalManagedId(it) }
-        if (rustIds.isNotEmpty()) {
-            scope.launch {
-                rustIds.forEach { id ->
-                    runCatching { engine.remove(id, batch.deleteFile) }
-                    if (batch.deleteFile) {
-                        rustTargets.find { it.id == id }?.let { target ->
-                            MediaStoreExporter.deleteExportedFile(appContext, target.filename, target.category)
-                        }
-                    }
-                }
-                refreshList()
-            }
-        }
+        val batch = _pendingDelete.value ?: return
+        if (expected != null && batch != expected) return
+        if (_pendingDelete.compareAndSet(batch, null)) removeBatch(batch, silent = true)
     }
 
     fun remove(id: String, deleteFile: Boolean, silent: Boolean = false) {
-        if (isLocalManagedId(id)) {
-            ytdlpEngine.cancel(id)
-            val target = _ytdlpDownloads.value.find { it.id == id }
-            _ytdlpDownloads.update { list -> list.filterNot { it.id == id } }
-            if (deleteFile && target != null) {
-                val f = File(target.savePath)
-                if (f.isFile) runCatching { f.delete() }
-                MediaStoreExporter.deleteExportedFile(appContext, target.filename, target.category)
-            }
-            if (!silent) {
-                _messages.tryEmit(if (deleteFile) "Deleted from library & storage" else "Removed from library")
-            }
-            return
-        }
-        val target = _rustDownloads.value.find { it.id == id }
-        _rustDownloads.update { list -> list.filterNot { it.id == id } }
+        removeBatch(PendingDelete(setOf(id), deleteFile), silent)
+    }
+
+    private fun removeBatch(batch: PendingDelete, silent: Boolean) {
+        val localIds = _ytdlpDownloads.value.filter { it.id in batch.ids }.map { it.id }
+        val stopping = localIds.associateWith { stopHybrid(it) }
+        _ytdlpDownloads.update { list -> list.filterNot { it.id in batch.ids } }
+        _rustDownloads.update { list -> list.filterNot { it.id in batch.ids } }
         scope.launch {
-            runCatching { engine.remove(id, deleteFile) }
-            if (deleteFile && target != null) {
-                MediaStoreExporter.deleteExportedFile(appContext, target.filename, target.category)
+            var failed = false
+            for (id in batch.ids) {
+                runCatching {
+                    fileLock(id).withLock {
+                        if (isLocalManagedId(id)) {
+                            if (id !in localIds) return@withLock
+                            stopping[id]?.join()
+                            if (batch.deleteFile) {
+                                val dir = File(ytdlpDir, id)
+                                check(dir.canonicalFile.parentFile == ytdlpDir.canonicalFile)
+                                check(!dir.exists() || dir.deleteRecursively())
+                            }
+                        } else {
+                            engine.remove(id, batch.deleteFile)
+                        }
+                        check(MediaStoreExporter.forgetExports(appContext, id, batch.deleteFile))
+                    }
+                }.onFailure { failed = true }
             }
             refreshList()
-            if (!silent) {
-                _messages.tryEmit(if (deleteFile) "Deleted from library & storage" else "Removed from library")
-            }
+            if (failed) _messages.tryEmit("Could not remove all selected items or files. Check Downloads.")
+            else if (!silent) _messages.tryEmit(if (batch.deleteFile) "Deleted download" else "Removed from library")
         }
     }
 }

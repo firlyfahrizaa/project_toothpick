@@ -1254,7 +1254,14 @@ private fun DownloadRowCard(
                     }
                 }
 
-                if (item.status == DownloadStatus.DOWNLOADING || item.status == DownloadStatus.PROBING) {
+                if (repository.isLocalManagedId(item.id)) {
+                    if (item.status == DownloadStatus.DOWNLOADING) {
+                        IconButton(onClick = { repository.cancel(item.id) }) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Cancel download")
+                        }
+                    }
+                } else if (item.status == DownloadStatus.DOWNLOADING || item.status == DownloadStatus.PROBING ||
+                    item.status == DownloadStatus.QUEUED) {
                     IconButton(onClick = { repository.pause(item.id) }) {
                         Icon(Icons.Rounded.Pause, contentDescription = "Pause")
                     }
