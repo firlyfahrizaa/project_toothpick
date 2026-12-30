@@ -116,13 +116,24 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$APK_NAME" --clobber
           else
+            cat > release_notes.md <<EOF
+          ## Toothpick ${TAG}
+
+          ### Highlights
+          - **New Needle Arrow App Icon** — Crisp ocean-blue radial adaptive VectorDrawable icon + Android 13+ Material You Monochrome support.
+          - **Settings Footer** — Added \`Made with ❤️ by firlyfahriza\` footer linking to [@firlyfahrizaa](https://github.com/firlyfahrizaa).
+          - **Mixed Carousel & Reels Extraction** — Accurate separation of photo/video/audio slides with individual download & preview; fixed Instagram/Facebook Reels falling back to cover photos.
+          - **In-App Preview + Live Quality Switch** — Media3 ExoPlayer DASH video+audio playback, live quality switching across all platforms, and responsive safe-area seekbar positioning.
+          - **Step-by-Step Error Guides** — Clear recovery steps with 1-tap Sign-In & auto-retry across all supported social platforms.
+          - **Lean & Fast Release Build** — Rust Core (\`opt-level = "z"\`, LTO, stripped) + R8 minification, resource shrinking, and pure \`arm64-v8a\` ABI.
+
+          ### Download & Checksum
+          - **APK:** \`${APK_NAME}\` (${SIZE})
+          - **SHA-256:** \`${SHA}\`
+          EOF
+            sed -i 's/^          //' release_notes.md
             gh release create "$TAG" "$APK_NAME" \
               --target main \
               --title "Toothpick ${TAG}" \
-              --generate-notes \
-              --notes-start-tag "" \
-              --notes "### Android Release (\`arm64-v8a\`)
-          - **File:** \`${APK_NAME}\` (${SIZE})
-          - **SHA-256:** \`${SHA}\`
-          - Built with Rust Core (\`opt-level = z\`, LTO, stripped) + R8 minification & resource shrinking."
+              --notes-file release_notes.md
           fi
