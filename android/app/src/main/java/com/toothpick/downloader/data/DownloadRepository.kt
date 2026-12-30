@@ -32,6 +32,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -280,6 +281,19 @@ class DownloadRepository(private val appContext: Context) {
     }
 
     init {
+        scope.launch {
+            val history = HybridHistory(ytdlpDir)
+            val restored = runCatching { history.load() }.getOrElse {
+                _messages.tryEmit("Could not read media history")
+                return@launch
+            }
+            _ytdlpDownloads.update { current -> (current + restored).distinctBy { it.id } }
+            _ytdlpDownloads.distinctUntilChangedBy { items -> items.map { it.id to it.status } }
+                .collect { items ->
+                    runCatching { history.save(items) }
+                        .onFailure { _messages.tryEmit("Could not save media history") }
+                }
+        }
         engine.setListener(object : ProgressListener {
             override fun onEvent(event: ProgressEvent) {
                 handleEvent(event)
