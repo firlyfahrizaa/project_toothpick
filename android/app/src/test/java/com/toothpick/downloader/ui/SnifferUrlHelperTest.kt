@@ -41,7 +41,7 @@ class SnifferUrlHelperTest {
     }
 
     @Test
-    fun stripsMetaByteRangeChunkParamsAndDeduplicatesToFullVideo() {
+    fun stripsMetaByteRangeChunkParamsAndDetectsDashVideoOnlyAndHeight() {
         val chunk1 = "https://scontent.cdninstagram.com/v/t50.2886-16/AQOTdISiz.mp4?efg=eyJ2ZW5jb2RlX3RhZyI6InZ0c192b2RfdXJsZ2VuLmNsaXBzLmMyLjcyMC5iYXNlbGluZSJ9&bytestart=0&byteend=504218&oe=1234"
         val chunk2 = "https://scontent.cdninstagram.com/v/t50.2886-16/AQOTdISiz.mp4?efg=eyJ2ZW5jb2RlX3RhZyI6InZ0c192b2RfdXJsZ2VuLmNsaXBzLmMyLjcyMC5iYXNlbGluZSJ9&bytestart=504219&byteend=1008436&oe=1234"
 
@@ -69,31 +69,164 @@ class SnifferUrlHelperTest {
         assertEquals(res1!!.url, res2!!.url)
         assertFalse(res1.url.contains("bytestart"))
         assertFalse(res1.url.contains("byteend"))
-        assertEquals("MP4 Video", res1.label)
+        assertEquals(SniffedTrackKind.VIDEO_ONLY, res1.trackKind)
+        assertEquals(720, res1.height)
+        assertEquals("720p MP4 Video Only", res1.label)
         assertEquals("Cool Reel on Instagram.mp4", res1.suggestedFilename)
         assertEquals("https://www.instagram.com/reel/DhefKJAy7Ao/", res1.referer)
     }
 
     @Test
-    fun detectsMetaDashAudioTrackFromEfgTag() {
-        val efg = Base64.getUrlEncoder().withoutPadding()
+    fun detectsMetaDashAudioTrackFromEfgTagAndPairsWithVideoOnly() {
+        val page = "https://www.instagram.com/reel/abc/"
+        val videoEfg = Base64.getUrlEncoder().withoutPadding()
+            .encodeToString("""{"vencode_tag":"dash_h264-basic-gen2_1080p"}""".toByteArray())
+        val audioEfg = Base64.getUrlEncoder().withoutPadding()
             .encodeToString("""{"vencode_tag":"dash_ln_heaac_vbr3_audio"}""".toByteArray())
-        val audioUrl = "https://scontent.cdninstagram.com/v/t50.2886-16/audio123.mp4?efg=$efg&bytestart=0&byteend=65535"
 
-        val res = SnifferUrlHelper.inspectSniffedRequest(
-            rawUrl = audioUrl,
+        val videoRes = SnifferUrlHelper.inspectSniffedRequest(
+            rawUrl = "https://scontent.cdninstagram.com/v/t50.2886-16/video1080.mp4?efg=$videoEfg&bytestart=0&byteend=65535",
             acceptHeader = "*/*",
             pageTitle = "Reel Sound",
-            pageUrl = "https://www.instagram.com/reel/abc/",
+            pageUrl = page,
             refererHeader = "https://www.instagram.com/",
             userAgent = "UA",
             cookie = null,
-        )
+        )!!
+        val audioRes = SnifferUrlHelper.inspectSniffedRequest(
+            rawUrl = "https://scontent.cdninstagram.com/v/t50.2886-16/audio123.mp4?efg=$audioEfg&bytestart=0&byteend=65535",
+            acceptHeader = "*/*",
+            pageTitle = "Reel Sound",
+            pageUrl = page,
+            refererHeader = "https://www.instagram.com/",
+            userAgent = "UA",
+            cookie = null,
+        )!!
 
-        assertNotNull(res)
-        assertTrue(res!!.isAudio)
-        assertEquals("M4A Audio", res.label)
-        assertEquals("Reel Sound_audio.m4a", res.suggestedFilename)
+        assertEquals(SniffedTrackKind.VIDEO_ONLY, videoRes.trackKind)
+        assertEquals(1080, videoRes.height)
+        assertTrue(audioRes.isAudio)
+        assertEquals(SniffedTrackKind.AUDIO_ONLY, audioRes.trackKind)
+        assertEquals(128, audioRes.bitrateKbps)
+        assertEquals("M4A Audio · 128 kbps", audioRes.label)
+        assertEquals("Reel Sound_audio.m4a", audioRes.suggestedFilename)
+
+        val all = listOf(videoRes, audioRes)
+        // With paired audio present, all 3 modes should be available and default to VIDEO_WITH_AUDIO
+        val modes = SnifferUrlHelper.availableModesFor(videoRes, all)
+        assertEquals(
+            setOf(
+                SnifferDownloadMode.VIDEO_WITH_AUDIO,
+                SnifferDownloadMode.VIDEO_ONLY,
+                SnifferDownloadMode.AUDIO_ONLY,
+            ),
+            modes,
+        )
+        assertEquals(SnifferDownloadMode.VIDEO_WITH_AUDIO, SnifferUrlHelper.defaultModeFor(videoRes, all))
+
+        val vaChoices = SnifferUrlHelper.buildQualityChoices(videoRes, all, SnifferDownloadMode.VIDEO_WITH_AUDIO)
+        assertEquals(1, vaChoices.size)
+        assertTrue(vaChoices[0].hasSound)
+        assertEquals(audioRes.url, vaChoices[0].pairedAudio?.url)
+        assertTrue(vaChoices[0].soundSummary.contains("Video + Sound"))
+
+        // Without paired audio, video-only should report only VIDEO_ONLY mode
+        val soloModes = SnifferUrlHelper.availableModesFor(videoRes, listOf(videoRes))
+        assertEquals(setOf(SnifferDownloadMode.VIDEO_ONLY), soloModes)
+        assertEquals(SnifferDownloadMode.VIDEO_ONLY, SnifferUrlHelper.defaultModeFor(videoRes, listOf(videoRes)))
+
+        // Sound only should include Original Audio + 3 MP3 quality options
+        val audioChoices = SnifferUrlHelper.buildQualityChoices(videoRes, all, SnifferDownloadMode.AUDIO_ONLY)
+        assertEquals(4, audioChoices.size)
+        assertEquals("original", audioChoices[0].audioFormat)
+        assertEquals(listOf(320, 192, 128), audioChoices.drop(1).map { it.audioBitrateKbps })
+    }
+
+    @Test
+    fun classifiesGoogleVideoAndRedditDashTracksAccurately() {
+        val ytMuxed = SnifferUrlHelper.inspectSniffedRequest(
+            rawUrl = "https://rr1---sn.googlevideo.com/videoplayback?itag=22&mime=video%2Fmp4&range=0-1000",
+            acceptHeader = "*/*",
+            pageTitle = "YouTube Clip",
+            pageUrl = "https://www.youtube.com/watch?v=abc",
+            refererHeader = null,
+            userAgent = "UA",
+            cookie = null,
+        )!!
+        assertEquals(SniffedTrackKind.VIDEO_WITH_AUDIO, ytMuxed.trackKind)
+        assertEquals(720, ytMuxed.height)
+
+        val ytVideoOnly = SnifferUrlHelper.inspectSniffedRequest(
+            rawUrl = "https://rr1---sn.googlevideo.com/videoplayback?itag=137&mime=video%2Fmp4&range=0-1000",
+            acceptHeader = "*/*",
+            pageTitle = "YouTube Clip",
+            pageUrl = "https://www.youtube.com/watch?v=abc",
+            refererHeader = null,
+            userAgent = "UA",
+            cookie = null,
+        )!!
+        assertEquals(SniffedTrackKind.VIDEO_ONLY, ytVideoOnly.trackKind)
+        assertEquals(1080, ytVideoOnly.height)
+
+        val ytAudioOnly = SnifferUrlHelper.inspectSniffedRequest(
+            rawUrl = "https://rr1---sn.googlevideo.com/videoplayback?itag=251&mime=audio%2Fwebm&range=0-1000",
+            acceptHeader = "*/*",
+            pageTitle = "YouTube Clip",
+            pageUrl = "https://www.youtube.com/watch?v=abc",
+            refererHeader = null,
+            userAgent = "UA",
+            cookie = null,
+        )!!
+        assertEquals(SniffedTrackKind.AUDIO_ONLY, ytAudioOnly.trackKind)
+        assertEquals(160, ytAudioOnly.bitrateKbps)
+
+        val redditVid = SnifferUrlHelper.inspectSniffedRequest(
+            rawUrl = "https://v.redd.it/abc123/DASH_720.mp4",
+            acceptHeader = "*/*",
+            pageTitle = "Reddit Clip",
+            pageUrl = "https://www.reddit.com/r/videos/comments/abc/",
+            refererHeader = null,
+            userAgent = "UA",
+            cookie = null,
+        )!!
+        assertEquals(SniffedTrackKind.VIDEO_ONLY, redditVid.trackKind)
+        assertEquals(720, redditVid.height)
+    }
+
+    @Test
+    fun parsesHlsAndDashManifestQualitiesAndAudioPresence() {
+        val hls = """
+            #EXTM3U
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",URI="audio.m3u8"
+            #EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080,AUDIO="aud"
+            1080.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=720x1280,AUDIO="aud"
+            720_vertical.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,AUDIO="aud"
+            360.m3u8
+        """.trimIndent()
+
+        val hlsInfo = SnifferUrlHelper.parseHlsMasterPlaylist(hls)
+        assertTrue(hlsInfo.hasAudio)
+        assertEquals(listOf(1080, 720, 360), hlsInfo.heights)
+
+        val mpd = """
+            <MPD>
+              <Period>
+                <AdaptationSet mimeType="video/mp4">
+                  <Representation id="1" width="1920" height="1080"/>
+                  <Representation id="2" width="1280" height="720"/>
+                </AdaptationSet>
+                <AdaptationSet mimeType="audio/mp4">
+                  <Representation id="3" bandwidth="128000"/>
+                </AdaptationSet>
+              </Period>
+            </MPD>
+        """.trimIndent()
+
+        val mpdInfo = SnifferUrlHelper.parseDashMpdManifest(mpd)
+        assertTrue(mpdInfo.hasAudio)
+        assertEquals(listOf(1080, 720), mpdInfo.heights)
     }
 
     @Test

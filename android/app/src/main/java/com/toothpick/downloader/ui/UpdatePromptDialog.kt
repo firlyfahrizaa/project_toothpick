@@ -126,3 +126,63 @@ fun UpdatePromptDialog(
         confirmButton = {},
     )
 }
+
+@Composable
+fun UpdateSignatureMismatchDialog(
+    filename: String,
+    onTryInstallAnyway: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            Icon(
+                imageVector = Icons.Rounded.SystemUpdate,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.error,
+                modifier = Modifier.size(30.dp),
+            )
+        },
+        title = {
+            Text(
+                text = "One-Time Reinstall Needed",
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.SemiBold,
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Your installed Toothpick uses a different signing key from this update, so Android will reject a direct overwrite (\"App not installed\").",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = "1. Your new APK is already saved at:\n   Downloads/Toothpick/$filename\n" +
+                            "2. Uninstall your old Toothpick app once.\n" +
+                            "3. Open File Manager → Downloads/Toothpick and tap the APK to install.\n" +
+                            "4. Future updates after this will install directly without uninstalling.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.padding(12.dp),
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = onDismiss) {
+                Text("Got It")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onTryInstallAnyway) {
+                Text("Try Install Anyway")
+            }
+        },
+    )
+}

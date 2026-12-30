@@ -19,7 +19,12 @@ import com.toothpick.downloader.hybrid.isCarouselItems
 import com.toothpick.downloader.hybrid.isInternalAssetHeader
 import com.toothpick.downloader.service.DownloadForegroundService
 import com.toothpick.downloader.storage.MediaStoreExporter
+import com.toothpick.downloader.ui.SniffedDownloadSelection
 import com.toothpick.downloader.ui.SniffedResource
+import com.toothpick.downloader.ui.SniffedTrackKind
+import com.toothpick.downloader.ui.SnifferDownloadMode
+import com.toothpick.downloader.update.ApkInstallOutcome
+import com.toothpick.downloader.update.ApkSignatureMismatch
 import com.toothpick.downloader.update.AppUpdater
 import com.toothpick.downloader.update.ReleaseInfo
 import kotlinx.coroutines.CancellationException
@@ -138,6 +143,13 @@ class DownloadRepository(private val appContext: Context) {
 
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val messages: SharedFlow<String> = _messages.asSharedFlow()
+
+    private val _updateSignatureMismatch = MutableStateFlow<ApkSignatureMismatch?>(null)
+    val updateSignatureMismatch: StateFlow<ApkSignatureMismatch?> = _updateSignatureMismatch
+
+    fun dismissUpdateSignatureMismatch() {
+        _updateSignatureMismatch.value = null
+    }
 
     private val _grabState = MutableStateFlow(GrabUiState())
     val grabState: StateFlow<GrabUiState> = _grabState
@@ -380,11 +392,20 @@ class DownloadRepository(private val appContext: Context) {
                         completed.mimeType, completed.category,
                     )
                     if (isAppUpdate) {
-                        val launched = AppUpdater.installApk(appContext, File(completed.savePath))
-                        _messages.tryEmit(
-                            if (launched) "Opening installer for ${completed.filename}"
-                            else "Update downloaded. Open ${completed.filename} in Library to install.",
-                        )
+                        val apkFile = File(completed.savePath)
+                        when (AppUpdater.installApkWithCheck(appContext, apkFile)) {
+                            ApkInstallOutcome.LAUNCHED ->
+                                _messages.tryEmit("Opening installer for ${completed.filename}")
+                            ApkInstallOutcome.SIGNATURE_MISMATCH -> {
+                                _updateSignatureMismatch.value = ApkSignatureMismatch(
+                                    apkFile = apkFile,
+                                    filename = completed.filename,
+                                )
+                                _messages.tryEmit("Update saved to Downloads/Toothpick — one-time reinstall needed.")
+                            }
+                            ApkInstallOutcome.FAILED ->
+                                _messages.tryEmit("Update downloaded. Open ${completed.filename} in Library to install.")
+                        }
                     } else {
                         _messages.tryEmit(
                             if (uri != null) "Saved ${completed.filename} to Downloads/Toothpick"
@@ -630,22 +651,68 @@ class DownloadRepository(private val appContext: Context) {
     }
 
     fun enqueueSniffed(res: SniffedResource) {
+        val defaultMode = when (res.trackKind) {
+            SniffedTrackKind.AUDIO_ONLY -> SnifferDownloadMode.AUDIO_ONLY
+            SniffedTrackKind.VIDEO_ONLY -> SnifferDownloadMode.VIDEO_ONLY
+            else -> SnifferDownloadMode.VIDEO_WITH_AUDIO
+        }
+        enqueueSniffedSelection(SniffedDownloadSelection(primary = res, mode = defaultMode))
+    }
+
+    fun enqueueSniffedSelection(selection: SniffedDownloadSelection) {
+        val res = selection.primary
+        val baseTitle = res.suggestedFilename
+            ?.substringBeforeLast('.')
+            ?.takeIf { it.isNotBlank() }
+            ?: "Sniffed Media"
+
+        if (res.trackKind == SniffedTrackKind.FILE) {
+            enqueue(res.url, res.suggestedFilename, res.toHeaders())
+            return
+        }
+
         if (res.isStreamPlaylist) {
-            val opt = YtdlpFormatOption(
-                id = "sniff_best",
-                label = res.label,
-                formatSelector = if (res.isAudio) "bestaudio/best" else "bestvideo*+bestaudio/best",
-                category = if (res.isAudio) MediaCategory.AUDIO else MediaCategory.VIDEO,
-                isAudioOnly = res.isAudio,
-            )
-            val cleanTitle = res.suggestedFilename
-                ?.substringBeforeLast('.')
-                ?.takeIf { it.isNotBlank() }
-                ?: "Sniffed Stream"
+            val h = selection.maxHeight
+            val opt = when (selection.mode) {
+                SnifferDownloadMode.AUDIO_ONLY -> {
+                    val br = selection.audioBitrateKbps ?: 192
+                    YtdlpFormatOption(
+                        id = "sniff_audio_$br",
+                        label = selection.qualityLabel ?: "MP3 ($br kbps)",
+                        formatSelector = "bestaudio/best",
+                        category = MediaCategory.AUDIO,
+                        audioFormat = "mp3",
+                        audioBitrate = "${br}K",
+                        isAudioOnly = true,
+                    )
+                }
+                SnifferDownloadMode.VIDEO_ONLY -> {
+                    val selector = if (h != null) "bv*[height<=$h]/bv*" else "bv*/bestvideo"
+                    YtdlpFormatOption(
+                        id = "sniff_vo_${h ?: "best"}",
+                        label = selection.qualityLabel ?: res.label,
+                        formatSelector = selector,
+                        category = MediaCategory.VIDEO,
+                    )
+                }
+                SnifferDownloadMode.VIDEO_WITH_AUDIO -> {
+                    val selector = if (h != null) {
+                        "bv*[height<=$h]+ba/b[height<=$h]/bv*+ba/b"
+                    } else {
+                        "bestvideo*+bestaudio/best"
+                    }
+                    YtdlpFormatOption(
+                        id = "sniff_va_${h ?: "best"}",
+                        label = selection.qualityLabel ?: res.label,
+                        formatSelector = selector,
+                        category = MediaCategory.VIDEO,
+                    )
+                }
+            }
             val info = YtdlpMediaInfo(
                 sourceUrl = res.url,
                 platformLabel = "Web Stream",
-                title = cleanTitle,
+                title = baseTitle,
                 uploader = null,
                 durationSec = null,
                 isPlaylist = false,
@@ -654,9 +721,206 @@ class DownloadRepository(private val appContext: Context) {
                 options = listOf(opt),
                 previewHeaders = res.toHeaders(),
             )
-            enqueueYtdlp(info, opt, accountId = cookieJar.candidateAccountsForUrl(res.url).firstOrNull()?.id)
-        } else {
-            enqueue(res.url, res.suggestedFilename, res.toHeaders())
+            enqueueYtdlp(
+                info = info,
+                option = opt,
+                includeAudio = selection.mode != SnifferDownloadMode.VIDEO_ONLY,
+                accountId = cookieJar.candidateAccountsForUrl(res.url).firstOrNull()?.id,
+            )
+            return
+        }
+
+        when (selection.mode) {
+            SnifferDownloadMode.VIDEO_WITH_AUDIO -> {
+                val pairedAudio = selection.pairedAudio
+                if (pairedAudio != null) {
+                    val heightSuffix = selection.maxHeight?.let { "_${it}p" }.orEmpty()
+                    val targetName = "${baseTitle}${heightSuffix}.mp4"
+                    enqueueMergedSniffedVideoAudio(
+                        video = res,
+                        audio = pairedAudio,
+                        displayFilename = targetName,
+                    )
+                } else {
+                    enqueue(res.url, res.suggestedFilename, res.toHeaders())
+                }
+            }
+            SnifferDownloadMode.VIDEO_ONLY -> {
+                if (res.trackKind == SniffedTrackKind.VIDEO_ONLY) {
+                    val heightSuffix = selection.maxHeight?.let { "_${it}p" }.orEmpty()
+                    val targetName = "${baseTitle}${heightSuffix}_nosound.mp4"
+                    enqueue(res.url, targetName, res.toHeaders())
+                } else {
+                    enqueueMutedSniffedVideo(res, baseTitle)
+                }
+            }
+            SnifferDownloadMode.AUDIO_ONLY -> {
+                val audioSrc = selection.pairedAudio ?: res
+                val fmt = selection.audioFormat
+                if ((fmt == null || fmt == "original") && audioSrc.trackKind == SniffedTrackKind.AUDIO_ONLY) {
+                    enqueue(audioSrc.url, audioSrc.suggestedFilename, audioSrc.toHeaders())
+                } else {
+                    enqueueSniffedAudioConvert(
+                        source = audioSrc,
+                        baseTitle = baseTitle,
+                        bitrateKbps = selection.audioBitrateKbps ?: 192,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun enqueueMergedSniffedVideoAudio(
+        video: SniffedResource,
+        audio: SniffedResource,
+        displayFilename: String,
+    ) {
+        val jobId = "ytdlp_${UUID.randomUUID()}"
+        val now = System.currentTimeMillis()
+        val initialItem = DownloadItem(
+            id = jobId,
+            url = video.url,
+            filename = displayFilename,
+            mimeType = "video/mp4",
+            category = MediaCategory.VIDEO,
+            savePath = File(ytdlpDir, jobId).absolutePath,
+            status = DownloadStatus.DOWNLOADING,
+            downloadedBytes = 0uL,
+            totalBytes = null,
+            speedBps = 0uL,
+            activeSegments = 2u,
+            errorMessage = null,
+            createdAtMs = now,
+            updatedAtMs = now,
+        )
+        _ytdlpDownloads.update { listOf(initialItem) + it }
+        DownloadForegroundService.start(appContext)
+        _messages.tryEmit("Merging video + audio: $displayFilename")
+        launchHybrid(initialItem) { outputDir ->
+            ytdlpEngine.mergeSniffedVideoAudio(
+                jobId = jobId,
+                filename = displayFilename,
+                videoUrl = video.url,
+                videoHeaders = video.toHeaders(),
+                audioUrl = audio.url,
+                audioHeaders = audio.toHeaders(),
+                outputDir = outputDir,
+            ) { dl, total ->
+                _ytdlpDownloads.update { list ->
+                    list.map { item ->
+                        if (item.id == jobId && item.status == DownloadStatus.DOWNLOADING) {
+                            item.copy(
+                                downloadedBytes = dl.toULong(),
+                                totalBytes = total.takeIf { it > 0L }?.toULong(),
+                                updatedAtMs = System.currentTimeMillis(),
+                            )
+                        } else {
+                            item
+                        }
+                    }
+                }
+            }.map { listOf(it) }
+        }
+    }
+
+    private fun enqueueMutedSniffedVideo(video: SniffedResource, baseTitle: String) {
+        val jobId = "ytdlp_${UUID.randomUUID()}"
+        val now = System.currentTimeMillis()
+        val displayName = "${baseTitle}_muted.mp4"
+        val initialItem = DownloadItem(
+            id = jobId,
+            url = video.url,
+            filename = displayName,
+            mimeType = "video/mp4",
+            category = MediaCategory.VIDEO,
+            savePath = File(ytdlpDir, jobId).absolutePath,
+            status = DownloadStatus.DOWNLOADING,
+            downloadedBytes = 0uL,
+            totalBytes = null,
+            speedBps = 0uL,
+            activeSegments = 1u,
+            errorMessage = null,
+            createdAtMs = now,
+            updatedAtMs = now,
+        )
+        _ytdlpDownloads.update { listOf(initialItem) + it }
+        DownloadForegroundService.start(appContext)
+        _messages.tryEmit("Downloading Video Only (Muted): $displayName")
+        launchHybrid(initialItem) { outputDir ->
+            ytdlpEngine.downloadVideoMuted(
+                jobId = jobId,
+                filename = "${baseTitle}.mp4",
+                url = video.url,
+                headers = video.toHeaders(),
+                outputDir = outputDir,
+            ) { dl, total ->
+                _ytdlpDownloads.update { list ->
+                    list.map { item ->
+                        if (item.id == jobId && item.status == DownloadStatus.DOWNLOADING) {
+                            item.copy(
+                                downloadedBytes = dl.toULong(),
+                                totalBytes = total.takeIf { it > 0L }?.toULong(),
+                                updatedAtMs = System.currentTimeMillis(),
+                            )
+                        } else {
+                            item
+                        }
+                    }
+                }
+            }.map { listOf(it) }
+        }
+    }
+
+    private fun enqueueSniffedAudioConvert(
+        source: SniffedResource,
+        baseTitle: String,
+        bitrateKbps: Int,
+    ) {
+        val jobId = "ytdlp_${UUID.randomUUID()}"
+        val now = System.currentTimeMillis()
+        val displayName = "${baseTitle}_${bitrateKbps}k.mp3"
+        val initialItem = DownloadItem(
+            id = jobId,
+            url = source.url,
+            filename = displayName,
+            mimeType = "audio/mpeg",
+            category = MediaCategory.AUDIO,
+            savePath = File(ytdlpDir, jobId).absolutePath,
+            status = DownloadStatus.DOWNLOADING,
+            downloadedBytes = 0uL,
+            totalBytes = null,
+            speedBps = 0uL,
+            activeSegments = 1u,
+            errorMessage = null,
+            createdAtMs = now,
+            updatedAtMs = now,
+        )
+        _ytdlpDownloads.update { listOf(initialItem) + it }
+        DownloadForegroundService.start(appContext)
+        _messages.tryEmit("Extracting Sound Only ($bitrateKbps kbps): $displayName")
+        launchHybrid(initialItem) { outputDir ->
+            ytdlpEngine.downloadAudioFromVideo(
+                jobId = jobId,
+                filename = "${baseTitle}_${bitrateKbps}k.mp4",
+                url = source.url,
+                headers = source.toHeaders(),
+                outputDir = outputDir,
+                bitrateKbps = bitrateKbps,
+            ) { dl, total ->
+                _ytdlpDownloads.update { list ->
+                    list.map { item ->
+                        if (item.id == jobId && item.status == DownloadStatus.DOWNLOADING) {
+                            item.copy(
+                                downloadedBytes = dl.toULong(),
+                                totalBytes = total.takeIf { it > 0L }?.toULong(),
+                                updatedAtMs = System.currentTimeMillis(),
+                            )
+                        } else {
+                            item
+                        }
+                    }
+                }
+            }.map { listOf(it) }
         }
     }
 
@@ -817,7 +1081,11 @@ class DownloadRepository(private val appContext: Context) {
                     playerClientArg = info.playerClientArg,
                     customHeaders = info.previewHeaders.filter {
                         it.name.equals("Referer", ignoreCase = true) ||
-                            it.name.equals("User-Agent", ignoreCase = true)
+                            it.name.equals("User-Agent", ignoreCase = true) ||
+                            (info.platformLabel == "Web Stream" &&
+                                file == null &&
+                                info.sourceUrl.startsWith("https://", ignoreCase = true) &&
+                                it.name.equals("Cookie", ignoreCase = true))
                     },
                 )
                 ytdlpEngine.download(req, outputDir) { prog ->

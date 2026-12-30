@@ -628,8 +628,8 @@ private fun QuickShareBottomSheet(
     if (showSniffer) {
         MediaSnifferDialog(
             initialUrl = url,
-            onDownloadSniffed = { res ->
-                repository.enqueueSniffed(res)
+            onDownloadSniffed = { selection ->
+                repository.enqueueSniffedSelection(selection)
                 showSniffer = false
                 onDismiss()
             },

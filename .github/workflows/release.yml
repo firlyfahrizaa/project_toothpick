@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.4.0)"
+        description: "Release tag (e.g. v0.5.0)"
         required: true
-        default: "v0.4.0"
+        default: "v0.5.0"
 
 permissions:
   contents: write
@@ -80,10 +80,26 @@ jobs:
           chmod +x scripts/build_rust.sh
           ./scripts/build_rust.sh --bindings-only
 
+      - name: Decode permanent release signing keystore
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.TOOTHPICK_KEYSTORE_BASE64 }}
+          KEYSTORE_PW: ${{ secrets.TOOTHPICK_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.TOOTHPICK_KEY_ALIAS }}
+          KEY_PW: ${{ secrets.TOOTHPICK_KEY_PASSWORD }}
+        run: |
+          if [[ -z "$KEYSTORE_B64" || -z "$KEYSTORE_PW" || -z "$KEY_ALIAS" || -z "$KEY_PW" ]]; then
+            echo "ERROR: Release signing secrets (TOOTHPICK_KEYSTORE_*) are required so updates install seamlessly." >&2
+            exit 1
+          fi
+          KS_FILE="$RUNNER_TEMP/toothpick-release.jks"
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$KS_FILE"
+          chmod 600 "$KS_FILE"
+          echo "TOOTHPICK_KEYSTORE_PATH=$KS_FILE" >> "$GITHUB_ENV"
+
       - name: Run Android release unit tests & build arm64-v8a Release APK
         working-directory: android
         env:
-          TOOTHPICK_KEYSTORE_PATH: ${{ secrets.TOOTHPICK_KEYSTORE_PATH }}
           TOOTHPICK_KEYSTORE_PASSWORD: ${{ secrets.TOOTHPICK_KEYSTORE_PASSWORD }}
           TOOTHPICK_KEY_ALIAS: ${{ secrets.TOOTHPICK_KEY_ALIAS }}
           TOOTHPICK_KEY_PASSWORD: ${{ secrets.TOOTHPICK_KEY_PASSWORD }}
@@ -91,13 +107,25 @@ jobs:
           chmod +x gradlew
           ./gradlew :app:testReleaseUnitTest :app:assembleRelease -Ptoothpick.abis=arm64-v8a --no-daemon
 
-      - name: Prepare Release APK & SHA-256
+      - name: Cleanup signing keystore
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/toothpick-release.jks"
+
+      - name: Prepare Release APK, verify signature & compute SHA-256
         id: artifact
         shell: bash
         run: |
           TAG="${{ steps.tag.outputs.name }}"
           APK_NAME="Toothpick-${TAG}-arm64-v8a-release.apk"
           cp android/app/build/outputs/apk/release/app-release.apk "$APK_NAME"
+          APKSIGNER="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          CERT_OUT=$("$APKSIGNER" verify --print-certs "$APK_NAME")
+          echo "$CERT_OUT"
+          if echo "$CERT_OUT" | grep -qi "Android Debug"; then
+            echo "ERROR: Release APK was signed with a temporary debug key!" >&2
+            exit 1
+          fi
           SHA=$(sha256sum "$APK_NAME" | awk '{print $1}')
           SIZE=$(du -h "$APK_NAME" | awk '{print $1}')
           echo "apk_name=$APK_NAME" >> "$GITHUB_OUTPUT"
@@ -120,9 +148,11 @@ jobs:
           ## Toothpick ${TAG}
 
           ### Bug Fixes & Improvements
-          - **Fixed In-App Video Preview HTTP Errors Across All Social Platforms** — Preserved per-stream CDN playback cookies (such as TikTok \`tt_chain_token\`) strictly for HTTPS trusted media hosts, added canonical platform \`Referer\` headers, added automatic fallback across quality tiers & paired audio tracks on playback errors, and moved playback error banners to a clean non-overlapping top pill with a Retry button.
-          - **Fixed TikTok & Social OAuth Login White Screen (Google / Third-Party Sign-In)** — Enabled multi-window popup WebViews (\`setSupportMultipleWindows(true)\` + \`onCreateWindow\` / \`onCloseWindow\`) so \`window.opener\` OAuth callbacks complete cleanly after 2FA approval on another device and auto-save credentials across TikTok, X/Twitter, Reddit, YouTube, Instagram, Facebook, and Threads.
-          - **Fixed "Browser or App May Not Be Secure" Error** — Switched Google Auth pages to a Google-trusted mobile User-Agent and stripped Android WebView \`; wv\` markers from in-app browser User-Agents.
+          - **Fixed "App not installed" on In-App Updates (Consistent Release Signing)** — Configured a permanent release signing keystore in CI so every future update (\`v0.5.0\` → newer) installs smoothly over the existing app without signature conflicts, plus added an in-app signature check with clear step-by-step guidance if an older differently-signed build is installed.
+          - **Fixed Missing Audio in Media Sniffer Downloads** — Automatically detects whether each sniffed video stream is **Video + Sound**, **Video Only**, or **Sound Only** (using URL/manifest metadata and real container track probing via \`MediaExtractor\`), automatically pairs DASH video-only streams with detected audio tracks from the same page, and merges them cleanly with bundled FFmpeg.
+          - **Media Sniffer Quality & Mode Selector** — After picking a sniffed media item or resolution, Toothpick automatically displays whether sound is available and lets you choose between **Video + Sound**, **Video Only**, and **Sound Only**, with quality choices for each mode (video resolutions + Original / 320k / 192k / 128k MP3 audio).
+
+          > **Note for users upgrading from v0.2.0 – v0.4.0:** Earlier releases were signed with temporary per-build keys, so please uninstall the old version **once** before installing \`v0.5.0\`. Every future update after \`v0.5.0\` will update directly in-place.
 
           ### Download & Checksum
           - **APK:** \`${APK_NAME}\` (${SIZE})

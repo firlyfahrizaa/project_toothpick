@@ -145,6 +145,7 @@ fun ToothpickAppUi(
     val appScope = rememberCoroutineScope()
     var currentTab by rememberSaveable { mutableStateOf(TopTab.GRAB) }
     var pendingUpdateRelease by remember { mutableStateOf<ReleaseInfo?>(null) }
+    val updateSignatureMismatch by repository.updateSignatureMismatch.collectAsState()
 
     LaunchedEffect(sharedUrl) {
         if (!sharedUrl.isNullOrBlank()) {
@@ -181,6 +182,19 @@ fun ToothpickAppUi(
             onDontShowToday = {
                 repository.dismissUpdateForToday()
                 pendingUpdateRelease = null
+            },
+        )
+    }
+
+    updateSignatureMismatch?.let { mismatch ->
+        UpdateSignatureMismatchDialog(
+            filename = mismatch.filename,
+            onTryInstallAnyway = {
+                repository.dismissUpdateSignatureMismatch()
+                AppUpdater.installApk(context, mismatch.apkFile)
+            },
+            onDismiss = {
+                repository.dismissUpdateSignatureMismatch()
             },
         )
     }
@@ -1259,7 +1273,7 @@ private fun GrabScreen(
     if (showSniffer) {
         MediaSnifferDialog(
             initialUrl = urlInput,
-            onDownloadSniffed = { res -> repository.enqueueSniffed(res) },
+            onDownloadSniffed = { selection -> repository.enqueueSniffedSelection(selection) },
             onDismiss = { showSniffer = false },
         )
     }

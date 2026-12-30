@@ -54,4 +54,15 @@ class AppUpdaterTest {
         assertTrue(formatted.contains("• Link profile"))
         assertFalse(formatted.contains("**"))
     }
+
+    @Test
+    fun detectsMatchingAndMismatchedSigningCertificates() {
+        val certA = setOf("3ca681134c290a6591f8a77b952f3397")
+        val certB = setOf("1504d715c849d02ba0158b3e1ea7e8b5")
+
+        assertTrue(AppUpdater.hasMatchingCertDigest(certA, certA) == true)
+        assertTrue(AppUpdater.hasMatchingCertDigest(certA, certB) == false)
+        assertTrue(AppUpdater.hasMatchingCertDigest(emptySet(), certA) == null)
+        assertTrue(AppUpdater.hasMatchingCertDigest(certA, emptySet()) == null)
+    }
 }

@@ -376,6 +376,11 @@ class YtdlpEngine(private val appContext: Context) {
                                 addOption("--referer", hdr.value)
                             hdr.name.equals("User-Agent", ignoreCase = true) && hdr.value.isNotBlank() ->
                                 addOption("--user-agent", hdr.value)
+                            hdr.name.equals("Cookie", ignoreCase = true) &&
+                                hdr.value.isNotBlank() &&
+                                validCookies == null &&
+                                request.url.trim().startsWith("https://", ignoreCase = true) ->
+                                addOption("--add-header", "Cookie:${hdr.value}")
                         }
                     }
 
@@ -988,10 +993,12 @@ class YtdlpEngine(private val appContext: Context) {
         url: String,
         headers: List<HttpHeader>,
         outputDir: File,
+        bitrateKbps: Int = 192,
         onStatus: (downloadedBytes: Long, totalBytes: Long) -> Unit,
     ): Result<File> = withContext(Dispatchers.IO) {
         ensureInitialized().onFailure { return@withContext Result.failure(it) }
         outputDir.mkdirs()
+        val safeBitrate = "${bitrateKbps.coerceIn(64, 320)}k"
         val workDir = File(appContext.cacheDir, "audio_$jobId").apply { mkdirs() }
         runCatching {
             val rawFile = File(workDir, "raw.mp4")
@@ -1017,7 +1024,7 @@ class YtdlpEngine(private val appContext: Context) {
             val mp3Cmd = listOf(
                 ffmpegBin.absolutePath, "-y",
                 "-i", rawFile.absolutePath,
-                "-vn", "-c:a", "libmp3lame", "-b:a", "192k",
+                "-vn", "-c:a", "libmp3lame", "-b:a", safeBitrate,
                 mp3File.absolutePath,
             )
             val (mp3Code, mp3Tail) = runFfmpeg(jobId, mp3Cmd, ldPaths)
@@ -1029,7 +1036,7 @@ class YtdlpEngine(private val appContext: Context) {
             val m4aCmd = listOf(
                 ffmpegBin.absolutePath, "-y",
                 "-i", rawFile.absolutePath,
-                "-vn", "-c:a", "aac", "-b:a", "192k",
+                "-vn", "-c:a", "aac", "-b:a", safeBitrate,
                 m4aFile.absolutePath,
             )
             val (m4aCode, m4aTail) = runFfmpeg(jobId, m4aCmd, ldPaths)
@@ -1038,6 +1045,104 @@ class YtdlpEngine(private val appContext: Context) {
                 throw IllegalStateException("FFmpeg audio extract failed (mp3=$mp3Code, m4a=$m4aCode): $m4aTail | $mp3Tail")
             }
             m4aFile
+        }.also {
+            workDir.deleteRecursively()
+        }
+    }
+
+    suspend fun mergeSniffedVideoAudio(
+        jobId: String,
+        filename: String,
+        videoUrl: String,
+        videoHeaders: List<HttpHeader>,
+        audioUrl: String,
+        audioHeaders: List<HttpHeader>,
+        outputDir: File,
+        onStatus: (downloadedBytes: Long, totalBytes: Long) -> Unit,
+    ): Result<File> = withContext(Dispatchers.IO) {
+        ensureInitialized().onFailure { return@withContext Result.failure(it) }
+        outputDir.mkdirs()
+        val workDir = File(appContext.cacheDir, "merge_$jobId").apply { mkdirs() }
+        runCatching {
+            val videoFile = File(workDir, "video.bin")
+            val audioFile = File(workDir, "audio.bin")
+            val videoBytes = downloadTempAsset(videoUrl, videoHeaders, videoFile)
+            onStatus(videoBytes, (videoBytes * 12L) / 10L)
+            val audioBytes = downloadTempAsset(audioUrl, audioHeaders, audioFile)
+            val totalBytes = videoBytes + audioBytes
+            onStatus(totalBytes, totalBytes)
+
+            val nativeDir = appContext.applicationInfo.nativeLibraryDir
+            val ffmpegBin = File(nativeDir, "libffmpeg.so")
+            if (!ffmpegBin.exists()) throw IllegalStateException("Bundled FFmpeg binary not found")
+            val ffBase = File(appContext.noBackupFilesDir, "youtubedl-android/packages")
+            val ldPaths = listOf(
+                File(ffBase, "ffmpeg/usr/lib").absolutePath,
+                File(ffBase, "ffmpeg/lib").absolutePath,
+                File(ffBase, "python/usr/lib").absolutePath,
+                nativeDir,
+            ).joinToString(":")
+
+            val cleanBase = filename
+                .substringBeforeLast('.')
+                .replace(Regex("""[^\w\s.-]"""), "_")
+                .trim()
+                .take(80)
+                .ifBlank { "video" }
+            val mp4File = File(outputDir, "$cleanBase.mp4")
+
+            // 1. Fast lossless stream copy into MP4
+            val copyCmd = listOf(
+                ffmpegBin.absolutePath, "-y",
+                "-i", videoFile.absolutePath,
+                "-i", audioFile.absolutePath,
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-c", "copy",
+                "-shortest",
+                "-movflags", "+faststart",
+                mp4File.absolutePath,
+            )
+            val (copyCode, copyTail) = runFfmpeg(jobId, copyCmd, ldPaths)
+            if (copyCode == 0 && mp4File.exists() && mp4File.length() > 0L) {
+                return@runCatching mp4File
+            }
+            mp4File.delete()
+
+            // 2. Copy video stream, transcode audio to AAC (handles Opus/WebM audio into MP4)
+            val aacCmd = listOf(
+                ffmpegBin.absolutePath, "-y",
+                "-i", videoFile.absolutePath,
+                "-i", audioFile.absolutePath,
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-c:v", "copy",
+                "-c:a", "aac", "-b:a", "192k",
+                "-shortest",
+                "-movflags", "+faststart",
+                mp4File.absolutePath,
+            )
+            val (aacCode, aacTail) = runFfmpeg(jobId, aacCmd, ldPaths)
+            if (aacCode == 0 && mp4File.exists() && mp4File.length() > 0L) {
+                return@runCatching mp4File
+            }
+            mp4File.delete()
+
+            // 3. Universal lossless fallback container (MKV accepts any codec combination)
+            val mkvFile = File(outputDir, "$cleanBase.mkv")
+            val mkvCmd = listOf(
+                ffmpegBin.absolutePath, "-y",
+                "-i", videoFile.absolutePath,
+                "-i", audioFile.absolutePath,
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-c", "copy",
+                "-shortest",
+                mkvFile.absolutePath,
+            )
+            val (mkvCode, mkvTail) = runFfmpeg(jobId, mkvCmd, ldPaths)
+            if (mkvCode != 0 || !mkvFile.exists() || mkvFile.length() == 0L) {
+                mkvFile.delete()
+                throw IllegalStateException("FFmpeg merge failed (copy=$copyCode, aac=$aacCode, mkv=$mkvCode): $mkvTail | $aacTail | $copyTail")
+            }
+            mkvFile
         }.also {
             workDir.deleteRecursively()
         }

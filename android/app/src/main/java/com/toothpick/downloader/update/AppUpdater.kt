@@ -2,6 +2,9 @@ package com.toothpick.downloader.update
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -9,6 +12,7 @@ import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 import java.time.LocalDate
 
 data class ReleaseInfo(
@@ -18,6 +22,17 @@ data class ReleaseInfo(
     val apkName: String?,
     val isNewer: Boolean,
     val apkSizeBytes: Long? = null,
+)
+
+enum class ApkInstallOutcome {
+    LAUNCHED,
+    SIGNATURE_MISMATCH,
+    FAILED,
+}
+
+data class ApkSignatureMismatch(
+    val apkFile: File,
+    val filename: String,
 )
 
 object AppUpdater {
@@ -127,6 +142,67 @@ object AppUpdater {
             } finally {
                 conn.disconnect()
             }
+        }
+    }
+
+    internal fun hasMatchingCertDigest(
+        installedDigests: Set<String>,
+        archiveDigests: Set<String>,
+    ): Boolean? {
+        if (installedDigests.isEmpty() || archiveDigests.isEmpty()) return null
+        return installedDigests.any { it in archiveDigests }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractSignerSha256Digests(info: PackageInfo?): Set<String> {
+        if (info == null) return emptySet()
+        val sigs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val signingInfo = info.signingInfo ?: return emptySet()
+            if (signingInfo.hasMultipleSigners()) {
+                signingInfo.apkContentsSigners
+            } else {
+                signingInfo.signingCertificateHistory ?: signingInfo.apkContentsSigners
+            }
+        } else {
+            info.signatures
+        } ?: return emptySet()
+
+        return sigs.mapNotNull { sig ->
+            runCatching {
+                val md = MessageDigest.getInstance("SHA-256")
+                md.digest(sig.toByteArray()).joinToString("") { "%02x".format(it) }
+            }.getOrNull()
+        }.toSet()
+    }
+
+    @Suppress("DEPRECATION")
+    fun verifyApkSignatureMatchesInstalled(context: Context, apkFile: File): Boolean? {
+        if (!apkFile.exists()) return null
+        return runCatching {
+            val pm = context.packageManager
+            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                PackageManager.GET_SIGNING_CERTIFICATES
+            } else {
+                PackageManager.GET_SIGNATURES
+            }
+            val installedInfo = pm.getPackageInfo(context.packageName, flags)
+            val archiveInfo = pm.getPackageArchiveInfo(apkFile.absolutePath, flags)
+            hasMatchingCertDigest(
+                installedDigests = extractSignerSha256Digests(installedInfo),
+                archiveDigests = extractSignerSha256Digests(archiveInfo),
+            )
+        }.getOrNull()
+    }
+
+    fun installApkWithCheck(context: Context, apkFile: File): ApkInstallOutcome {
+        if (!apkFile.exists()) return ApkInstallOutcome.FAILED
+        if (verifyApkSignatureMatchesInstalled(context, apkFile) == false) {
+            return ApkInstallOutcome.SIGNATURE_MISMATCH
+        }
+        return if (installApk(context, apkFile)) {
+            ApkInstallOutcome.LAUNCHED
+        } else {
+            ApkInstallOutcome.FAILED
         }
     }
 
