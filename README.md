@@ -1,6 +1,8 @@
 <div align="center">
 
-# 🪡 Toothpick
+<img src="docs/assets/toothpick-icon.png" alt="Toothpick Icon" width="128" height="128" />
+
+# Toothpick
 
 **Native Android Media, Social & Torrent Downloader**
 
@@ -138,7 +140,7 @@ The APK is output to `android/app/build/outputs/apk/debug/app-debug.apk`.
 ```powershell
 .\scripts\build_rust.ps1 -Release -Targets arm64-v8a
 cd android
-.\gradlew.bat :app:assembleRelease
+.\gradlew.bat :app:assembleRelease -Ptoothpick.abis=arm64-v8a
 ```
 
 ## Privacy & Security
@@ -160,5 +162,5 @@ This project is licensed under the **GNU General Public License v3.0** — see [
 ---
 
 <div align="center">
-Built with Rust & Jetpack Compose.
+Made with ❤️ by <a href="https://github.com/firlyfahrizaa">firlyfahriza</a> · Built with Rust & Jetpack Compose
 </div>

@@ -21,6 +21,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
 import org.json.JSONObject
+import uniffi.toothpick_core.ExtractedMedia
 import uniffi.toothpick_core.HttpHeader
 import uniffi.toothpick_core.MediaCategory
 import java.io.File
@@ -57,6 +58,14 @@ data class YtdlpProgress(
     val exactTotalBytes: Long = 0L,
 )
 
+data class YtdlpPreviewStream(
+    val label: String,
+    val videoUrl: String,
+    val audioUrl: String? = null,
+    val height: Int = 0,
+    val fps: Int = 0,
+)
+
 data class YtdlpMediaInfo(
     val sourceUrl: String,
     val platformLabel: String,
@@ -70,6 +79,10 @@ data class YtdlpMediaInfo(
     val playerClientArg: String? = null,
     val thumbnailUrl: String? = null,
     val previewVideoUrl: String? = null,
+    val previewAudioUrl: String? = null,
+    val previewQualities: List<YtdlpPreviewStream> = emptyList(),
+    val previewHeaders: List<HttpHeader> = emptyList(),
+    val nativeMedia: ExtractedMedia? = null,
 )
 
 data class YtdlpDownloadRequest(
@@ -79,6 +92,7 @@ data class YtdlpDownloadRequest(
     val option: YtdlpFormatOption,
     val includeSubtitles: Boolean = false,
     val allowPlaylist: Boolean = false,
+    val playlistItemIndex: Int? = null,
     val cookiesFile: File? = null,
     val playerClientArg: String? = null,
 )
@@ -211,7 +225,7 @@ class YtdlpEngine(private val appContext: Context) {
                 }
                 attempt.onSuccess { info ->
                     val hasSpecificResolutions = info.options.count { !it.isAudioOnly } > 1
-                    if (hasSpecificResolutions || info.isPlaylist) {
+                    if (info.nativeMedia != null || hasSpecificResolutions || info.isPlaylist) {
                         return@withContext Result.success(info)
                     }
                     if (bestFallback == null) bestFallback = info
@@ -329,7 +343,10 @@ class YtdlpEngine(private val appContext: Context) {
                     addOption("--buffer-size", "64K")
                     addOption("--extractor-retries", "3")
                     addOption("--socket-timeout", "15")
-                    if (!request.allowPlaylist) {
+                    val slideIdx = request.playlistItemIndex
+                    if (slideIdx != null && slideIdx > 0) {
+                        addOption("--playlist-items", slideIdx.toString())
+                    } else if (!request.allowPlaylist) {
                         addOption("--no-playlist")
                     }
                     val validCookies = request.cookiesFile?.takeIf { it.exists() }
@@ -633,8 +650,16 @@ class YtdlpEngine(private val appContext: Context) {
             ),
         )
 
+        val nativeMedia = YtdlpCarouselParser.tryParseSocialCarouselOrPhoto(url, obj)
+        val (previewStreams, previewHeaders) = YtdlpCarouselParser.extractPreviewStreams(obj)
+        val preferredStream = previewStreams.firstOrNull { it.height in 480..1080 }
+            ?: previewStreams.firstOrNull()
+        val effectivePreviewUrl = preferredStream?.videoUrl ?: bestPreviewUrl
+        val effectivePreviewAudioUrl = if (preferredStream != null) preferredStream.audioUrl else null
         val thumbnailUrl = obj.optString("thumbnail")
             .takeIf { it.startsWith("http://") || it.startsWith("https://") }
+            ?: nativeMedia?.thumbnailUrl
+            ?: YtdlpCarouselParser.fallbackPlaylistThumbnail(obj)
         return YtdlpMediaInfo(
             sourceUrl = url,
             platformLabel = platformLabel,
@@ -647,7 +672,11 @@ class YtdlpEngine(private val appContext: Context) {
             options = options,
             playerClientArg = playerClientArg,
             thumbnailUrl = thumbnailUrl,
-            previewVideoUrl = bestPreviewUrl,
+            previewVideoUrl = effectivePreviewUrl,
+            previewAudioUrl = effectivePreviewAudioUrl,
+            previewQualities = previewStreams,
+            previewHeaders = previewHeaders,
+            nativeMedia = nativeMedia,
         )
     }
 
@@ -925,6 +954,67 @@ class YtdlpEngine(private val appContext: Context) {
                 throw IllegalStateException("FFmpeg mute failed (code $code): $tail")
             }
             outFile
+        }.also {
+            workDir.deleteRecursively()
+        }
+    }
+
+    suspend fun downloadAudioFromVideo(
+        jobId: String,
+        filename: String,
+        url: String,
+        headers: List<HttpHeader>,
+        outputDir: File,
+        onStatus: (downloadedBytes: Long, totalBytes: Long) -> Unit,
+    ): Result<File> = withContext(Dispatchers.IO) {
+        ensureInitialized().onFailure { return@withContext Result.failure(it) }
+        outputDir.mkdirs()
+        val workDir = File(appContext.cacheDir, "audio_$jobId").apply { mkdirs() }
+        runCatching {
+            val rawFile = File(workDir, "raw.mp4")
+            val bytes = downloadTempAsset(url, headers, rawFile)
+            onStatus(bytes, bytes)
+            val nativeDir = appContext.applicationInfo.nativeLibraryDir
+            val ffmpegBin = File(nativeDir, "libffmpeg.so")
+            if (!ffmpegBin.exists()) throw IllegalStateException("Bundled FFmpeg binary not found")
+            val ffBase = File(appContext.noBackupFilesDir, "youtubedl-android/packages")
+            val ldPaths = listOf(
+                File(ffBase, "ffmpeg/usr/lib").absolutePath,
+                File(ffBase, "ffmpeg/lib").absolutePath,
+                File(ffBase, "python/usr/lib").absolutePath,
+                nativeDir,
+            ).joinToString(":")
+            val cleanBase = filename
+                .substringBeforeLast('.')
+                .replace(Regex("""[^\w\s.-]"""), "_")
+                .trim()
+                .take(80)
+                .ifBlank { "audio" }
+            val mp3File = File(outputDir, "${cleanBase}_audio.mp3")
+            val mp3Cmd = listOf(
+                ffmpegBin.absolutePath, "-y",
+                "-i", rawFile.absolutePath,
+                "-vn", "-c:a", "libmp3lame", "-b:a", "192k",
+                mp3File.absolutePath,
+            )
+            val (mp3Code, mp3Tail) = runFfmpeg(jobId, mp3Cmd, ldPaths)
+            if (mp3Code == 0 && mp3File.exists() && mp3File.length() > 0L) {
+                return@runCatching mp3File
+            }
+            mp3File.delete()
+            val m4aFile = File(outputDir, "${cleanBase}_audio.m4a")
+            val m4aCmd = listOf(
+                ffmpegBin.absolutePath, "-y",
+                "-i", rawFile.absolutePath,
+                "-vn", "-c:a", "aac", "-b:a", "192k",
+                m4aFile.absolutePath,
+            )
+            val (m4aCode, m4aTail) = runFfmpeg(jobId, m4aCmd, ldPaths)
+            if (m4aCode != 0 || !m4aFile.exists() || m4aFile.length() == 0L) {
+                m4aFile.delete()
+                throw IllegalStateException("FFmpeg audio extract failed (mp3=$mp3Code, m4a=$m4aCode): $m4aTail | $mp3Tail")
+            }
+            m4aFile
         }.also {
             workDir.deleteRecursively()
         }

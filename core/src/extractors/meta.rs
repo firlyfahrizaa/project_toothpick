@@ -78,6 +78,8 @@ pub fn parse_instagram_api_v1_json(
     let post = root
         .pointer("/items/0")
         .or_else(|| root.pointer("/graphql/shortcode_media"))
+        .or_else(|| root.pointer("/data/xdt_shortcode_media"))
+        .or_else(|| root.pointer("/data/shortcode_media"))
         .or_else(|| root.get("shortcode_media"))?;
 
     let author = post
@@ -121,8 +123,8 @@ pub fn parse_instagram_api_v1_json(
     let mut seen_urls = HashSet::new();
     let mut seen_photo_keys = HashSet::new();
     let mut thumb: Option<String> = None;
-    let mut photo_count = 0usize;
     let mut video_count = 0usize;
+    let mut audio_count = 0usize;
 
     let carousel_slides: Vec<&serde_json::Value> = if let Some(arr) =
         post.get("carousel_media").and_then(|v| v.as_array())
@@ -139,34 +141,41 @@ pub fn parse_instagram_api_v1_json(
 
     let media_type = post.get("media_type").and_then(|v| v.as_u64());
     if media_type == Some(8) || !carousel_slides.is_empty() {
-        for slide in carousel_slides {
+        for (idx, slide) in carousel_slides.iter().enumerate() {
+            let slide_num = idx + 1;
+            let slide_poster = extract_best_ig_photo_from_node(slide).map(|(u, _, _)| u);
             if is_ig_video_node(slide) {
-                for (w, h, vurl) in extract_ig_videos_from_node(slide) {
-                    if !seen_urls.insert(vurl.clone()) {
-                        continue;
+                if let Some((w, h, vurl)) = extract_ig_videos_from_node(slide).into_iter().next() {
+                    if seen_urls.insert(vurl.clone()) {
+                        let label = if w > 0 && h > 0 {
+                            format!("Slide {} · {}p Video (MP4)", slide_num, w.min(h))
+                        } else {
+                            format!("Slide {} · Video (MP4)", slide_num)
+                        };
+                        let mut item_headers = headers.clone();
+                        if let Some(ref poster) = slide_poster {
+                            item_headers.push(HttpHeader {
+                                name: "X-Thumb-Url".to_string(),
+                                value: poster.clone(),
+                            });
+                        }
+                        assets.push(MediaAsset {
+                            id: format!("ig_slide_{}_vid", slide_num),
+                            url: vurl,
+                            filename: format!("{}_slide_{}.mp4", base_name, slide_num),
+                            mime_type: Some("video/mp4".to_string()),
+                            category: MediaCategory::Video,
+                            quality_label: label,
+                            width: (w > 0).then_some(w),
+                            height: (h > 0).then_some(h),
+                            size_bytes: None,
+                            is_audio_only: false,
+                            headers: item_headers,
+                        });
                     }
-                    video_count += 1;
-                    let label = if w > 0 && h > 0 {
-                        format!("{}p ({}x{}) MP4", w.min(h), w, h)
-                    } else {
-                        format!("Video {} (MP4)", video_count)
-                    };
-                    assets.push(MediaAsset {
-                        id: format!("ig_vid_{}", video_count),
-                        url: vurl,
-                        filename: format!("{}_{}.mp4", base_name, video_count),
-                        mime_type: Some("video/mp4".to_string()),
-                        category: MediaCategory::Video,
-                        quality_label: label,
-                        width: (w > 0).then_some(w),
-                        height: (h > 0).then_some(h),
-                        size_bytes: None,
-                        is_audio_only: false,
-                        headers: headers.clone(),
-                    });
                 }
                 if thumb.is_none() {
-                    thumb = extract_best_ig_photo_from_node(slide).map(|(u, _, _)| u);
+                    thumb = slide_poster;
                 }
             } else if let Some((purl, w, h)) = extract_best_ig_photo_from_node(slide) {
                 let key = canonical_fb_photo_key(&purl);
@@ -174,18 +183,17 @@ pub fn parse_instagram_api_v1_json(
                     if thumb.is_none() {
                         thumb = Some(purl.clone());
                     }
-                    photo_count += 1;
                     let (ext, mime) = infer_image_ext_mime(&purl);
                     let label = match (w, h) {
                         (Some(ww), Some(hh)) if ww > 0 && hh > 0 => {
-                            format!("Photo {} ({}x{})", photo_count, ww, hh)
+                            format!("Slide {} · Photo ({}x{})", slide_num, ww, hh)
                         }
-                        _ => format!("Photo {}", photo_count),
+                        _ => format!("Slide {} · Photo", slide_num),
                     };
                     assets.push(MediaAsset {
-                        id: format!("ig_photo_{}", photo_count),
+                        id: format!("ig_slide_{}_photo", slide_num),
                         url: purl,
-                        filename: format!("{}_photo_{}.{}", base_name, photo_count, ext),
+                        filename: format!("{}_slide_{}.{}", base_name, slide_num, ext),
                         mime_type: Some(mime.to_string()),
                         category: MediaCategory::Photo,
                         quality_label: label,
@@ -197,8 +205,27 @@ pub fn parse_instagram_api_v1_json(
                     });
                 }
             }
+            if let Some(slide_audio) = find_audio_url_in_json(slide) {
+                if seen_urls.insert(slide_audio.clone()) {
+                    audio_count += 1;
+                    assets.push(MediaAsset {
+                        id: format!("ig_audio_{}", audio_count),
+                        url: slide_audio,
+                        filename: format!("{}_slide_{}_audio.m4a", base_name, slide_num),
+                        mime_type: Some("audio/mp4".to_string()),
+                        category: MediaCategory::Audio,
+                        quality_label: format!("Slide {} · Audio (M4A)", slide_num),
+                        width: None,
+                        height: None,
+                        size_bytes: None,
+                        is_audio_only: true,
+                        headers: headers.clone(),
+                    });
+                }
+            }
         }
     } else if media_type == Some(2) || is_ig_video_node(post) {
+        let poster = extract_best_ig_photo_from_node(post).map(|(u, _, _)| u);
         for (w, h, vurl) in extract_ig_videos_from_node(post) {
             if !seen_urls.insert(vurl.clone()) {
                 continue;
@@ -209,6 +236,13 @@ pub fn parse_instagram_api_v1_json(
             } else {
                 format!("Video {} (MP4)", video_count)
             };
+            let mut item_headers = headers.clone();
+            if let Some(ref p) = poster {
+                item_headers.push(HttpHeader {
+                    name: "X-Thumb-Url".to_string(),
+                    value: p.clone(),
+                });
+            }
             assets.push(MediaAsset {
                 id: format!("ig_vid_{}", video_count),
                 url: vurl,
@@ -220,10 +254,10 @@ pub fn parse_instagram_api_v1_json(
                 height: (h > 0).then_some(h),
                 size_bytes: None,
                 is_audio_only: false,
-                headers: headers.clone(),
+                headers: item_headers,
             });
         }
-        thumb = extract_best_ig_photo_from_node(post).map(|(u, _, _)| u);
+        thumb = poster;
     } else if let Some((purl, w, h)) = extract_best_ig_photo_from_node(post) {
         if seen_urls.insert(purl.clone()) {
             thumb = Some(purl.clone());
@@ -259,8 +293,9 @@ pub fn parse_instagram_api_v1_json(
 
     if let Some(aurl) = audio_url {
         if seen_urls.insert(aurl.clone()) {
+            audio_count += 1;
             assets.push(MediaAsset {
-                id: "ig_audio_1".to_string(),
+                id: format!("ig_audio_{}", audio_count),
                 url: aurl,
                 filename: format!("{}_audio.m4a", base_name),
                 mime_type: Some("audio/mp4".to_string()),
@@ -359,35 +394,50 @@ pub async fn extract_instagram(
     }
 
     // 2. Fast public embed endpoint (~300ms, avoids full SPA shell)
-    let target = build_ig_embed_url(raw_url).unwrap_or_else(|| raw_url.to_string());
-    let mut req = client
-        .get(&target)
-        .timeout(Duration::from_secs(5))
-        .header("User-Agent", DESKTOP_CHROME_UA)
-        .header("Accept-Language", "en-US,en;q=0.9");
-    if let Some(c) = cookie {
-        req = req.header("Cookie", c);
+    let mut embed_targets = Vec::new();
+    if let Some(primary) = build_ig_embed_url(raw_url) {
+        embed_targets.push(primary);
     }
-    if let Ok(resp) = req.send().await {
-        if let Ok(html) = resp.text().await {
-            let mut parsed = parse_meta_html(
-                Platform::Instagram,
-                raw_url,
-                &html,
-                "https://www.instagram.com/",
-            );
-            if !parsed.items.is_empty() {
-                if let Some(c) = cookie {
-                    for item in &mut parsed.items {
-                        if item.headers.iter().all(|h| !h.name.eq_ignore_ascii_case("cookie")) {
-                            item.headers.push(HttpHeader {
-                                name: "Cookie".to_string(),
-                                value: c.to_string(),
-                            });
+    if let Some(ref sc) = shortcode {
+        let alt = format!("https://www.instagram.com/p/{}/embed/captioned/", sc);
+        if !embed_targets.contains(&alt) {
+            embed_targets.push(alt);
+        }
+    }
+    if embed_targets.is_empty() {
+        embed_targets.push(raw_url.to_string());
+    }
+
+    for target in embed_targets {
+        let mut req = client
+            .get(&target)
+            .timeout(Duration::from_secs(5))
+            .header("User-Agent", DESKTOP_CHROME_UA)
+            .header("Accept-Language", "en-US,en;q=0.9");
+        if let Some(c) = cookie {
+            req = req.header("Cookie", c);
+        }
+        if let Ok(resp) = req.send().await {
+            if let Ok(html) = resp.text().await {
+                let mut parsed = parse_meta_html(
+                    Platform::Instagram,
+                    raw_url,
+                    &html,
+                    "https://www.instagram.com/",
+                );
+                if !parsed.items.is_empty() && !parsed.requires_ytdlp_fallback {
+                    if let Some(c) = cookie {
+                        for item in &mut parsed.items {
+                            if item.headers.iter().all(|h| !h.name.eq_ignore_ascii_case("cookie")) {
+                                item.headers.push(HttpHeader {
+                                    name: "Cookie".to_string(),
+                                    value: c.to_string(),
+                                });
+                            }
                         }
                     }
+                    return Ok(parsed);
                 }
-                return Ok(parsed);
             }
         }
     }
@@ -1233,13 +1283,15 @@ fn parse_facebook_html_with_cookie(
         }
     }
 
-    // Only emit photos if there are no videos, OR if this is a multi-photo album (prevents video cover thumbnail leaking as Photo)
+    // Only emit photos if there are no videos, OR if this is a multi-photo album (prevents video cover thumbnail leaking as Photo).
+    // Never emit photos when the URL is explicitly a Reel/Watch/Video link and no video was found — fall back to yt-dlp instead.
+    let video_only_url = is_video_only_fb_url(source_url);
     let has_video = assets.iter().any(|a| a.category == MediaCategory::Video);
     let first_photo_thumb = photo_order
         .first()
         .and_then(|k| photo_map.get(k))
         .map(|c| c.url.clone());
-    if !has_video || photo_order.len() > 1 {
+    if !video_only_url && (!has_video || photo_order.len() > 1) {
         let total_photos = photo_order.len();
         for (i, key) in photo_order.into_iter().enumerate() {
             if let Some(cand) = photo_map.remove(&key) {
@@ -1279,8 +1331,8 @@ fn parse_facebook_html_with_cookie(
         }
     }
 
-    // 3. Fallback to og:image only if no video or JSON photos found
-    if assets.is_empty() {
+    // 3. Fallback to og:image only if no video or JSON photos found AND URL is not explicitly a Reel/Video link
+    if assets.is_empty() && !video_only_url {
         if let Some(img) = thumb.clone() {
             let (ext, mime) = infer_image_ext_mime(&img);
             let hdrs = if img.contains("lookaside.fbsbx.com") || is_crawler {
@@ -1310,6 +1362,18 @@ fn parse_facebook_html_with_cookie(
             .find(|a| a.category == MediaCategory::Photo)
             .map(|a| a.url.clone())
     });
+    if let Some(ref poster) = final_thumb {
+        for item in &mut assets {
+            if item.category == MediaCategory::Video
+                && item.headers.iter().all(|h| !h.name.eq_ignore_ascii_case("X-Thumb-Url"))
+            {
+                item.headers.push(HttpHeader {
+                    name: "X-Thumb-Url".to_string(),
+                    value: poster.clone(),
+                });
+            }
+        }
+    }
     let needs_fallback = assets.is_empty();
     ExtractedMedia {
         platform: Platform::Facebook,
@@ -1320,6 +1384,22 @@ fn parse_facebook_html_with_cookie(
         items: assets,
         requires_ytdlp_fallback: needs_fallback,
     }
+}
+
+fn is_video_only_fb_url(raw_url: &str) -> bool {
+    let lower = raw_url.to_ascii_lowercase();
+    lower.contains("fb.watch/")
+        || lower.contains("/reel/")
+        || lower.contains("/reels/")
+        || lower.contains("/watch")
+        || lower.contains("/videos/")
+        || lower.contains("/share/r/")
+        || lower.contains("/share/v/")
+}
+
+fn is_video_only_ig_url(raw_url: &str) -> bool {
+    let lower = raw_url.to_ascii_lowercase();
+    lower.contains("/reel/") || lower.contains("/reels/") || lower.contains("/tv/")
 }
 
 fn is_generic_fb_title(title: &str) -> bool {
@@ -1636,13 +1716,123 @@ pub fn parse_meta_html(
     }
 }
 
+fn extract_json_from_escaped_js_string(
+    html: &str,
+    escaped_marker: &str,
+    json_needle: &str,
+    open: u8,
+    close: u8,
+    max_scan: usize,
+) -> Option<serde_json::Value> {
+    let mut cursor = 0;
+    let bytes = html.as_bytes();
+    while let Some(rel) = html[cursor..].find(escaped_marker) {
+        let marker_pos = cursor + rel;
+        // Walk backwards to find the unescaped opening '"' of the enclosing JS string literal
+        let mut start = marker_pos;
+        let search_floor = marker_pos.saturating_sub(max_scan);
+        let mut quote_start = None;
+        while start > search_floor {
+            start -= 1;
+            if bytes[start] == b'"' {
+                let mut slashes = 0usize;
+                let mut k = start;
+                while k > 0 && bytes[k - 1] == b'\\' {
+                    slashes += 1;
+                    k -= 1;
+                }
+                if slashes % 2 == 0 {
+                    quote_start = Some(start);
+                    break;
+                }
+            }
+        }
+        if let Some(qs) = quote_start {
+            // Walk forwards from qs + 1 to find the matching unescaped closing '"'
+            let limit = (qs + 1 + max_scan).min(bytes.len());
+            let mut i = qs + 1;
+            let mut escaped = false;
+            let mut quote_end = None;
+            while i < limit {
+                if escaped {
+                    escaped = false;
+                } else if bytes[i] == b'\\' {
+                    escaped = true;
+                } else if bytes[i] == b'"' {
+                    quote_end = Some(i + 1);
+                    break;
+                }
+                i += 1;
+            }
+            if let Some(qe) = quote_end {
+                if let Ok(decoded) = serde_json::from_str::<String>(&html[qs..qe]) {
+                    if let Some(val) = extract_json_value_after(&decoded, json_needle, open, close, max_scan) {
+                        return Some(val);
+                    }
+                }
+                cursor = qe;
+                continue;
+            }
+        }
+        cursor = marker_pos + escaped_marker.len();
+    }
+    None
+}
+
 pub fn parse_instagram_html(source_url: &str, html: &str, referer: &str) -> ExtractedMedia {
-    let title = extract_meta_content(html, "og:title")
-        .unwrap_or_else(|| "IG Media".to_string());
     let headers = vec![HttpHeader {
         name: "Referer".to_string(),
         value: referer.to_string(),
     }];
+
+    // 1. Prefer structured post JSON (shortcode_media / xdt_shortcode_media), raw or JS-escaped
+    let post_obj = extract_json_value_after(html, "\"shortcode_media\":", b'{', b'}', 1_048_576)
+        .or_else(|| extract_json_value_after(html, "\"xdt_shortcode_media\":", b'{', b'}', 1_048_576))
+        .or_else(|| {
+            extract_json_from_escaped_js_string(
+                html,
+                "\\\"shortcode_media\\\":",
+                "\"shortcode_media\":",
+                b'{',
+                b'}',
+                1_048_576,
+            )
+        })
+        .or_else(|| {
+            extract_json_from_escaped_js_string(
+                html,
+                "\\\"xdt_shortcode_media\\\":",
+                "\"xdt_shortcode_media\":",
+                b'{',
+                b'}',
+                1_048_576,
+            )
+        });
+
+    let author = post_obj.as_ref().and_then(|post| {
+        post.pointer("/user/username")
+            .or_else(|| post.pointer("/owner/username"))
+            .and_then(|v| v.as_str())
+            .filter(|u| !u.trim().is_empty())
+            .map(|u| format!("@{}", u.trim()))
+    });
+    let json_title = post_obj.as_ref().and_then(|post| {
+        post.pointer("/caption/text")
+            .or_else(|| post.pointer("/edge_media_to_caption/edges/0/node/text"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(100).collect::<String>())
+    });
+    let title = extract_meta_content(html, "og:title")
+        .filter(|t| !t.eq_ignore_ascii_case("Instagram"))
+        .or(json_title)
+        .unwrap_or_else(|| {
+            author
+                .as_ref()
+                .map(|a| format!("Post by {}", a.trim_start_matches('@')))
+                .unwrap_or_else(|| "IG Media".to_string())
+        });
     let base_name = sanitize_filename(format!("ig_{}", title.chars().take(40).collect::<String>()));
 
     struct IgAcc<'a> {
@@ -1653,11 +1843,12 @@ pub fn parse_instagram_html(source_url: &str, html: &str, referer: &str) -> Extr
         seen_photo_keys: HashSet<String>,
         photo_count: usize,
         video_count: usize,
+        audio_count: usize,
         thumb: Option<String>,
     }
 
     impl<'a> IgAcc<'a> {
-        fn push_photo(&mut self, url: String, w: Option<u32>, h: Option<u32>) {
+        fn push_photo(&mut self, url: String, w: Option<u32>, h: Option<u32>, slide_num: Option<usize>) {
             if !url.starts_with("http") {
                 return;
             }
@@ -1670,16 +1861,31 @@ pub fn parse_instagram_html(source_url: &str, html: &str, referer: &str) -> Extr
             }
             self.photo_count += 1;
             let (ext, mime) = infer_image_ext_mime(&url);
-            let label = match (w, h) {
-                (Some(ww), Some(hh)) if ww > 0 && hh > 0 => {
+            let label = match (slide_num, w, h) {
+                (Some(sn), Some(ww), Some(hh)) if ww > 0 && hh > 0 => {
+                    format!("Slide {} · Photo ({}x{})", sn, ww, hh)
+                }
+                (Some(sn), _, _) => format!("Slide {} · Photo", sn),
+                (None, Some(ww), Some(hh)) if ww > 0 && hh > 0 => {
                     format!("Photo {} ({}x{})", self.photo_count, ww, hh)
                 }
                 _ => format!("Photo {}", self.photo_count),
             };
+            let (id, filename) = if let Some(sn) = slide_num {
+                (
+                    format!("ig_slide_{}_photo", sn),
+                    format!("{}_slide_{}.{}", self.base_name, sn, ext),
+                )
+            } else {
+                (
+                    format!("ig_photo_{}", self.photo_count),
+                    format!("{}_photo_{}.{}", self.base_name, self.photo_count, ext),
+                )
+            };
             self.assets.push(MediaAsset {
-                id: format!("ig_photo_{}", self.photo_count),
+                id,
                 url,
-                filename: format!("{}_photo_{}.{}", self.base_name, self.photo_count, ext),
+                filename,
                 mime_type: Some(mime.to_string()),
                 category: MediaCategory::Photo,
                 quality_label: label,
@@ -1697,21 +1903,45 @@ pub fn parse_instagram_html(source_url: &str, html: &str, referer: &str) -> Extr
             w: Option<u32>,
             h: Option<u32>,
             custom_label: Option<String>,
+            slide_num: Option<usize>,
+            poster: Option<&str>,
         ) {
             if !url.starts_with("http") || !self.seen_urls.insert(url.clone()) {
                 return;
             }
             self.video_count += 1;
-            let label = custom_label.unwrap_or_else(|| match (w, h) {
-                (Some(ww), Some(hh)) if ww > 0 && hh > 0 => {
+            let label = custom_label.unwrap_or_else(|| match (slide_num, w, h) {
+                (Some(sn), Some(ww), Some(hh)) if ww > 0 && hh > 0 => {
+                    format!("Slide {} · {}p Video (MP4)", sn, ww.min(hh))
+                }
+                (Some(sn), _, _) => format!("Slide {} · Video (MP4)", sn),
+                (None, Some(ww), Some(hh)) if ww > 0 && hh > 0 => {
                     format!("{}p ({}x{}) MP4", ww.min(hh), ww, hh)
                 }
                 _ => format!("Video {} (MP4)", self.video_count),
             });
+            let (id, filename) = if let Some(sn) = slide_num {
+                (
+                    format!("ig_slide_{}_vid", sn),
+                    format!("{}_slide_{}.mp4", self.base_name, sn),
+                )
+            } else {
+                (
+                    format!("ig_vid_{}", self.video_count),
+                    format!("{}_{}.mp4", self.base_name, self.video_count),
+                )
+            };
+            let mut item_headers = self.headers.to_vec();
+            if let Some(p) = poster.filter(|u| u.starts_with("http")) {
+                item_headers.push(HttpHeader {
+                    name: "X-Thumb-Url".to_string(),
+                    value: p.to_string(),
+                });
+            }
             self.assets.push(MediaAsset {
-                id: format!("ig_vid_{}", self.video_count),
+                id,
                 url,
-                filename: format!("{}_{}.mp4", self.base_name, self.video_count),
+                filename,
                 mime_type: Some("video/mp4".to_string()),
                 category: MediaCategory::Video,
                 quality_label: label,
@@ -1719,6 +1949,37 @@ pub fn parse_instagram_html(source_url: &str, html: &str, referer: &str) -> Extr
                 height: h,
                 size_bytes: None,
                 is_audio_only: false,
+                headers: item_headers,
+            });
+        }
+
+        fn push_audio(&mut self, url: String, slide_num: Option<usize>) {
+            if !url.starts_with("http") || !self.seen_urls.insert(url.clone()) {
+                return;
+            }
+            self.audio_count += 1;
+            let (filename, label) = if let Some(sn) = slide_num {
+                (
+                    format!("{}_slide_{}_audio.m4a", self.base_name, sn),
+                    format!("Slide {} · Audio (M4A)", sn),
+                )
+            } else {
+                (
+                    format!("{}_audio.m4a", self.base_name),
+                    "Post Audio (M4A)".to_string(),
+                )
+            };
+            self.assets.push(MediaAsset {
+                id: format!("ig_audio_{}", self.audio_count),
+                url,
+                filename,
+                mime_type: Some("audio/mp4".to_string()),
+                category: MediaCategory::Audio,
+                quality_label: label,
+                width: None,
+                height: None,
+                size_bytes: None,
+                is_audio_only: true,
                 headers: self.headers.to_vec(),
             });
         }
@@ -1732,12 +1993,9 @@ pub fn parse_instagram_html(source_url: &str, html: &str, referer: &str) -> Extr
         seen_photo_keys: HashSet::new(),
         photo_count: 0,
         video_count: 0,
+        audio_count: 0,
         thumb: extract_meta_content(html, "og:image").filter(|u| u.starts_with("http")),
     };
-
-    // 1. Prefer structured post JSON (shortcode_media / xdt_shortcode_media)
-    let post_obj = extract_json_value_after(html, "\"shortcode_media\":", b'{', b'}', 262_144)
-        .or_else(|| extract_json_value_after(html, "\"xdt_shortcode_media\":", b'{', b'}', 262_144));
 
     let mut handled_structured = false;
     if let Some(ref post) = post_obj {
@@ -1754,41 +2012,81 @@ pub fn parse_instagram_html(source_url: &str, html: &str, referer: &str) -> Extr
 
         if !carousel_slides.is_empty() {
             handled_structured = true;
-            for slide in carousel_slides {
+            for (idx, slide) in carousel_slides.iter().enumerate() {
+                let slide_num = idx + 1;
+                let slide_poster = extract_best_ig_photo_from_node(slide).map(|(u, _, _)| u);
                 if is_ig_video_node(slide) {
                     let vids = extract_ig_videos_from_node(slide);
                     if let Some((w, h, vurl)) = vids.into_iter().next() {
-                        acc.push_video(vurl, (w > 0).then_some(w), (h > 0).then_some(h), None);
+                        acc.push_video(
+                            vurl,
+                            (w > 0).then_some(w),
+                            (h > 0).then_some(h),
+                            None,
+                            Some(slide_num),
+                            slide_poster.as_deref(),
+                        );
                     }
                     if acc.thumb.is_none() {
-                        acc.thumb = extract_best_ig_photo_from_node(slide).map(|(u, _, _)| u);
+                        acc.thumb = slide_poster;
                     }
                 } else if let Some((purl, w, h)) = extract_best_ig_photo_from_node(slide) {
-                    acc.push_photo(purl, w, h);
+                    acc.push_photo(purl, w, h, Some(slide_num));
+                }
+                if let Some(slide_audio) = find_audio_url_in_json(slide) {
+                    acc.push_audio(slide_audio, Some(slide_num));
                 }
             }
         } else if is_ig_video_node(post) {
             handled_structured = true;
+            let poster = extract_best_ig_photo_from_node(post).map(|(u, _, _)| u);
             for (w, h, vurl) in extract_ig_videos_from_node(post) {
-                acc.push_video(vurl, (w > 0).then_some(w), (h > 0).then_some(h), None);
+                acc.push_video(
+                    vurl,
+                    (w > 0).then_some(w),
+                    (h > 0).then_some(h),
+                    None,
+                    None,
+                    poster.as_deref(),
+                );
             }
             if acc.thumb.is_none() {
-                acc.thumb = extract_best_ig_photo_from_node(post).map(|(u, _, _)| u);
+                acc.thumb = poster;
             }
         } else if let Some((purl, w, h)) = extract_best_ig_photo_from_node(post) {
             handled_structured = true;
-            acc.push_photo(purl, w, h);
+            acc.push_photo(purl, w, h, None);
         }
     }
 
     // 2. Standalone carousel_media / edge_sidecar_to_children if outer post_obj wasn't found
     if !handled_structured {
         let standalone_slides: Option<Vec<serde_json::Value>> =
-            extract_json_value_after(html, "\"carousel_media\":", b'[', b']', 262_144)
+            extract_json_value_after(html, "\"carousel_media\":", b'[', b']', 1_048_576)
+                .or_else(|| {
+                    extract_json_from_escaped_js_string(
+                        html,
+                        "\\\"carousel_media\\\":",
+                        "\"carousel_media\":",
+                        b'[',
+                        b']',
+                        1_048_576,
+                    )
+                })
                 .and_then(|v| v.as_array().cloned())
                 .filter(|a| !a.is_empty())
                 .or_else(|| {
-                    extract_json_value_after(html, "\"edge_sidecar_to_children\":", b'{', b'}', 262_144)
+                    extract_json_value_after(html, "\"edge_sidecar_to_children\":", b'{', b'}', 1_048_576)
+                        .or_else(|| {
+                            extract_json_from_escaped_js_string(
+                                html,
+                                "\\\"edge_sidecar_to_children\\\":",
+                                "\"edge_sidecar_to_children\":",
+                                b'{',
+                                b'}',
+                                1_048_576,
+                            )
+                        })
                         .and_then(|v| v.get("edges").and_then(|e| e.as_array()).cloned())
                         .map(|edges| edges.into_iter().filter_map(|e| e.get("node").cloned()).collect::<Vec<_>>())
                         .filter(|a| !a.is_empty())
@@ -1796,16 +2094,28 @@ pub fn parse_instagram_html(source_url: &str, html: &str, referer: &str) -> Extr
 
         if let Some(slides) = standalone_slides {
             handled_structured = true;
-            for slide in &slides {
+            for (idx, slide) in slides.iter().enumerate() {
+                let slide_num = idx + 1;
+                let slide_poster = extract_best_ig_photo_from_node(slide).map(|(u, _, _)| u);
                 if is_ig_video_node(slide) {
                     if let Some((w, h, vurl)) = extract_ig_videos_from_node(slide).into_iter().next() {
-                        acc.push_video(vurl, (w > 0).then_some(w), (h > 0).then_some(h), None);
+                        acc.push_video(
+                            vurl,
+                            (w > 0).then_some(w),
+                            (h > 0).then_some(h),
+                            None,
+                            Some(slide_num),
+                            slide_poster.as_deref(),
+                        );
                     }
                     if acc.thumb.is_none() {
-                        acc.thumb = extract_best_ig_photo_from_node(slide).map(|(u, _, _)| u);
+                        acc.thumb = slide_poster;
                     }
                 } else if let Some((purl, w, h)) = extract_best_ig_photo_from_node(slide) {
-                    acc.push_photo(purl, w, h);
+                    acc.push_photo(purl, w, h, Some(slide_num));
+                }
+                if let Some(slide_audio) = find_audio_url_in_json(slide) {
+                    acc.push_audio(slide_audio, Some(slide_num));
                 }
             }
         }
@@ -1828,24 +2138,25 @@ pub fn parse_instagram_html(source_url: &str, html: &str, referer: &str) -> Extr
             for (needle, label) in video_keys {
                 for raw_match in find_all_json_string_values(html, needle) {
                     let clean = unescape_json_url(&raw_match);
-                    acc.push_video(clean, None, None, Some(label.to_string()));
+                    acc.push_video(clean, None, None, Some(label.to_string()), None, None);
                 }
             }
             for og_key in ["og:video:secure_url", "og:video"] {
                 if let Some(vurl) = extract_meta_content(html, og_key) {
-                    acc.push_video(vurl, None, None, Some("Video MP4".to_string()));
+                    acc.push_video(vurl, None, None, Some("Video MP4".to_string()), None, None);
                 }
             }
         }
 
-        if acc.video_count == 0 {
+        let video_only_url = is_video_only_ig_url(source_url);
+        if acc.video_count == 0 && !video_only_url {
             for raw_match in find_all_json_string_values(html, "\"display_url\":\"") {
                 let clean = unescape_json_url(&raw_match);
-                acc.push_photo(clean, None, None);
+                acc.push_photo(clean, None, None, None);
             }
             if acc.assets.is_empty() {
                 if let Some(img) = acc.thumb.clone() {
-                    acc.push_photo(img, None, None);
+                    acc.push_photo(img, None, None, None);
                 }
             }
         } else if acc.thumb.is_none() {
@@ -1858,29 +2169,19 @@ pub fn parse_instagram_html(source_url: &str, html: &str, referer: &str) -> Extr
 
     // 4. Optional background audio track (photo carousels with music, or reels with separate audio URL)
     if let Some(audio_url) = extract_json_audio_url(post_obj.as_ref(), html) {
-        if acc.seen_urls.insert(audio_url.clone()) {
-            acc.assets.push(MediaAsset {
-                id: "ig_audio_1".to_string(),
-                url: audio_url,
-                filename: format!("{}_audio.m4a", base_name),
-                mime_type: Some("audio/mp4".to_string()),
-                category: MediaCategory::Audio,
-                quality_label: "Post Audio (M4A)".to_string(),
-                width: None,
-                height: None,
-                size_bytes: None,
-                is_audio_only: true,
-                headers: headers.clone(),
-            });
-        }
+        acc.push_audio(audio_url, None);
     }
 
-    let needs_fallback = acc.assets.is_empty();
+    let needs_fallback = acc.assets.is_empty()
+        || (is_video_only_ig_url(source_url) && acc.video_count == 0);
+    if needs_fallback && is_video_only_ig_url(source_url) && acc.video_count == 0 {
+        acc.assets.clear();
+    }
     ExtractedMedia {
         platform: Platform::Instagram,
         source_url: source_url.to_string(),
         title,
-        author: None,
+        author,
         thumbnail_url: acc.thumb,
         items: acc.assets,
         requires_ytdlp_fallback: needs_fallback,
@@ -2415,5 +2716,100 @@ mod tests {
         assert_eq!(audios.len(), 1);
         assert!(photos[0].url.contains("p1_orig.jpg"));
         assert!(audios[0].url.contains("track.m4a"));
+    }
+
+    #[test]
+    fn instagram_api_v1_mixed_carousel_deduplicates_video_versions_per_slide() {
+        let json = r#"{
+            "items": [{
+                "media_type": 8,
+                "user": {"username": "google"},
+                "caption": {"text": "Mixed carousel demo"},
+                "carousel_media": [
+                    {
+                        "media_type": 1,
+                        "image_versions2": {"candidates": [
+                            {"width": 1080, "height": 1350, "url": "https://scontent.cdninstagram.com/v/slide1.jpg"}
+                        ]}
+                    },
+                    {
+                        "media_type": 2,
+                        "image_versions2": {"candidates": [
+                            {"width": 1080, "height": 1920, "url": "https://scontent.cdninstagram.com/v/slide2_poster.jpg"}
+                        ]},
+                        "video_versions": [
+                            {"width": 540, "height": 960, "url": "https://scontent.cdninstagram.com/v/slide2_sd.mp4"},
+                            {"width": 1080, "height": 1920, "url": "https://scontent.cdninstagram.com/v/slide2_hd.mp4"}
+                        ]
+                    }
+                ],
+                "music_metadata": {
+                    "music_info": {
+                        "music_asset_info": {
+                            "progressive_download_url": "https://scontent.cdninstagram.com/v/music.m4a"
+                        }
+                    }
+                }
+            }]
+        }"#;
+        let res = parse_instagram_api_v1_json(
+            "https://www.instagram.com/p/DgdL5zPmjFX/",
+            json,
+            &[],
+        )
+        .expect("should parse mixed IG carousel");
+        assert_eq!(res.items.len(), 3);
+        assert_eq!(res.items[0].category, MediaCategory::Photo);
+        assert!(res.items[0].quality_label.starts_with("Slide 1"));
+        assert_eq!(res.items[1].category, MediaCategory::Video);
+        assert!(res.items[1].quality_label.starts_with("Slide 2"));
+        assert!(res.items[1].url.contains("slide2_hd.mp4"));
+        assert!(res.items[1].headers.iter().any(|h| h.name == "X-Thumb-Url" && h.value.contains("slide2_poster.jpg")));
+        assert_eq!(res.items[2].category, MediaCategory::Audio);
+    }
+
+    #[test]
+    fn instagram_embed_escaped_js_string_carousel_parses_mixed_slides() {
+        let inner = r#"{"gql_data":{"shortcode_media":{"__typename":"GraphSidecar","owner":{"username":"google"},"edge_media_to_caption":{"edges":[{"node":{"text":"Escaped embed carousel"}}]},"edge_sidecar_to_children":{"edges":[{"node":{"__typename":"GraphImage","is_video":false,"display_url":"https://scontent.cdninstagram.com/v/s1.jpg","dimensions":{"width":1080,"height":1350}}},{"node":{"__typename":"GraphVideo","is_video":true,"display_url":"https://scontent.cdninstagram.com/v/s2_poster.jpg","video_url":"https://scontent.cdninstagram.com/v/s2.mp4","dimensions":{"width":1080,"height":1920}}}]}}}}"#;
+        let escaped = serde_json::to_string(inner).unwrap();
+        let html = format!(
+            r#"<html><head><title>Instagram</title></head><body><script>new ServerJS().handle({{"require":[["PolarisEmbed",null,[{}]]]}});</script></body></html>"#,
+            escaped
+        );
+        let res = parse_instagram_html(
+            "https://www.instagram.com/p/DgdL5zPmjFX/",
+            &html,
+            "https://www.instagram.com/",
+        );
+        assert!(!res.requires_ytdlp_fallback);
+        assert_eq!(res.author.as_deref(), Some("@google"));
+        assert_eq!(res.title, "Escaped embed carousel");
+        assert_eq!(res.items.len(), 2);
+        assert_eq!(res.items[0].category, MediaCategory::Photo);
+        assert!(res.items[0].quality_label.starts_with("Slide 1"));
+        assert_eq!(res.items[1].category, MediaCategory::Video);
+        assert!(res.items[1].quality_label.starts_with("Slide 2"));
+        assert!(res.items[1].url.contains("s2.mp4"));
+    }
+
+    #[test]
+    fn instagram_and_facebook_reel_urls_never_fall_back_to_cover_photo() {
+        let ig_html = r#"<html><head><meta property="og:image" content="https://scontent.cdninstagram.com/v/reel_cover.jpg" /></head><body></body></html>"#;
+        let ig = parse_instagram_html(
+            "https://www.instagram.com/reel/DhjXvaFhXfE/",
+            ig_html,
+            "https://www.instagram.com/",
+        );
+        assert!(ig.items.is_empty());
+        assert!(ig.requires_ytdlp_fallback);
+
+        let fb_html = r#"<html><head><meta property="og:image" content="https://scontent.fbcdn.net/v/reel_cover.jpg" /></head><body></body></html>"#;
+        let fb = parse_facebook_html(
+            "https://www.facebook.com/reel/1234567890/",
+            fb_html,
+            false,
+        );
+        assert!(fb.items.is_empty());
+        assert!(fb.requires_ytdlp_fallback);
     }
 }

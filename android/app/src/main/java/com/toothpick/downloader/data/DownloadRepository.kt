@@ -4,12 +4,19 @@ import android.content.Context
 import com.toothpick.downloader.auth.CookieJarManager
 import com.toothpick.downloader.auth.LoginPlatform
 import com.toothpick.downloader.auth.StoredAccount
+import com.toothpick.downloader.hybrid.INTERNAL_HEADER_LIVE_CLIP
 import com.toothpick.downloader.hybrid.YtdlpChannel
 import com.toothpick.downloader.hybrid.YtdlpDownloadRequest
 import com.toothpick.downloader.hybrid.YtdlpEngine
 import com.toothpick.downloader.hybrid.YtdlpFormatOption
 import com.toothpick.downloader.hybrid.YtdlpMediaInfo
 import com.toothpick.downloader.hybrid.YtdlpPluginState
+import com.toothpick.downloader.hybrid.YtdlpPreviewStream
+import com.toothpick.downloader.hybrid.assetPreviewAudioUrl
+import com.toothpick.downloader.hybrid.assetPreviewUrl
+import com.toothpick.downloader.hybrid.assetYtdlpSlideTarget
+import com.toothpick.downloader.hybrid.isCarouselItems
+import com.toothpick.downloader.hybrid.isInternalAssetHeader
 import com.toothpick.downloader.service.DownloadForegroundService
 import com.toothpick.downloader.storage.MediaStoreExporter
 import com.toothpick.downloader.ui.SniffedResource
@@ -75,6 +82,7 @@ data class GrabUiState(
     val livePhotoDurationSec: Int = 15,
     val livePhotoLoop: Boolean = false,
     val videoWithAudio: Boolean = true,
+    val extractAudioFromVideo: Boolean = false,
     val activeAccountId: String? = null,
 )
 
@@ -176,17 +184,23 @@ class DownloadRepository(private val appContext: Context) {
                                 val hasVideo = items.any { it.category == MediaCategory.VIDEO }
                                 val hasPhotos = items.any { it.category == MediaCategory.PHOTO }
                                 val hasAudio = items.any { it.category == MediaCategory.AUDIO }
+                                val isCarousel = isCarouselItems(items)
+                                val categoryCount = listOf(hasVideo, hasPhotos, hasAudio).count { it }
                                 val filter = when {
+                                    isCarousel && categoryCount > 1 -> null
                                     hasPhotos && !hasVideo -> MediaCategory.PHOTO
                                     hasVideo -> MediaCategory.VIDEO
                                     hasAudio -> MediaCategory.AUDIO
                                     else -> null
                                 }
                                 val initial = if (filter != null) items.filter { it.category == filter } else items
-                                val selected = if (filter == MediaCategory.PHOTO) {
-                                    initial.map { it.id }.toSet()
-                                } else {
-                                    pickHighestQualityAsset(initial)?.id?.let { setOf(it) }.orEmpty()
+                                val selected = when {
+                                    isCarousel -> {
+                                        val visualSlides = initial.filter { it.category != MediaCategory.AUDIO }
+                                        (if (visualSlides.isNotEmpty()) visualSlides else initial).map { it.id }.toSet()
+                                    }
+                                    filter == MediaCategory.PHOTO -> initial.map { it.id }.toSet()
+                                    else -> pickHighestQualityAsset(initial)?.id?.let { setOf(it) }.orEmpty()
                                 }
                                 val photoCount = items.count { it.category == MediaCategory.PHOTO }
                                 cur.copy(
@@ -198,6 +212,7 @@ class DownloadRepository(private val appContext: Context) {
                                     livePhotoDurationSec = if (photoCount > 1) (photoCount * 3).coerceIn(5, 30) else 15,
                                     livePhotoLoop = false,
                                     videoWithAudio = true,
+                                    extractAudioFromVideo = false,
                                     activeAccountId = winningAccountId,
                                 )
                             }
@@ -212,6 +227,7 @@ class DownloadRepository(private val appContext: Context) {
                                     includeSubtitles = false,
                                     allowPlaylist = false,
                                     videoWithAudio = true,
+                                    extractAudioFromVideo = false,
                                     activeAccountId = winningAccountId,
                                 )
                             }
@@ -235,8 +251,15 @@ class DownloadRepository(private val appContext: Context) {
         }
     }
 
-    fun selectGrabNativeFilter(category: MediaCategory, selectedIds: Set<String>) {
-        _grabState.update { it.copy(nativeFilter = category, selectedIds = selectedIds, livePhotoMode = false) }
+    fun selectGrabNativeFilter(category: MediaCategory?, selectedIds: Set<String>? = null) {
+        _grabState.update { cur ->
+            cur.copy(
+                nativeFilter = category,
+                selectedIds = selectedIds ?: cur.selectedIds,
+                livePhotoMode = false,
+                extractAudioFromVideo = if (category == MediaCategory.PHOTO || category == MediaCategory.AUDIO) false else cur.extractAudioFromVideo,
+            )
+        }
     }
 
     fun setGrabLivePhotoMode(enabled: Boolean, photoIds: Set<String>? = null) {
@@ -262,7 +285,11 @@ class DownloadRepository(private val appContext: Context) {
     }
 
     fun setGrabVideoWithAudio(withAudio: Boolean) {
-        _grabState.update { it.copy(videoWithAudio = withAudio) }
+        _grabState.update { it.copy(videoWithAudio = withAudio, extractAudioFromVideo = false) }
+    }
+
+    fun setGrabVideoAudioMode(withAudio: Boolean, extractAudioOnly: Boolean) {
+        _grabState.update { it.copy(videoWithAudio = withAudio, extractAudioFromVideo = extractAudioOnly) }
     }
 
     fun toggleGrabSelection(id: String) {
@@ -444,6 +471,9 @@ class DownloadRepository(private val appContext: Context) {
                     ytdlpEngine.inspect(trimmed, file)
                 }
                 val info = ytRes.getOrNull()
+                if (info?.nativeMedia != null && info.nativeMedia.items.isNotEmpty()) {
+                    return@withContext Result.success(HybridInspection.Native(info.nativeMedia) to accountId)
+                }
                 if (info != null && info.options.isNotEmpty()) {
                     return@withContext Result.success(HybridInspection.Ytdlp(info) to accountId)
                 }
@@ -523,6 +553,23 @@ class DownloadRepository(private val appContext: Context) {
                 estimatedSizeBytes = if (dur > 0L) (128_000L * dur) / 8L else null,
             ),
         )
+        val previewStreams = media.items.mapNotNull { asset ->
+            val purl = assetPreviewUrl(asset) ?: return@mapNotNull null
+            val h = asset.height?.toInt() ?: 0
+            val fpsTier = asset.id.substringAfter("p_", "").toIntOrNull() ?: 0
+            val shortLabel = asset.qualityLabel
+                .removeSuffix(" (MP4)")
+                .replace(" Full HD", " HD")
+            YtdlpPreviewStream(
+                label = shortLabel,
+                videoUrl = purl,
+                audioUrl = assetPreviewAudioUrl(asset),
+                height = h,
+                fps = fpsTier,
+            )
+        }
+        val defaultPreview = previewStreams.firstOrNull { it.height in 480..1080 }
+            ?: previewStreams.firstOrNull()
         return YtdlpMediaInfo(
             sourceUrl = media.sourceUrl,
             platformLabel = "YouTube",
@@ -535,6 +582,9 @@ class DownloadRepository(private val appContext: Context) {
             options = options,
             playerClientArg = "youtube:player_client=android_vr",
             thumbnailUrl = media.thumbnailUrl,
+            previewVideoUrl = defaultPreview?.videoUrl,
+            previewAudioUrl = defaultPreview?.audioUrl,
+            previewQualities = previewStreams,
         )
     }
 
@@ -809,8 +859,9 @@ class DownloadRepository(private val appContext: Context) {
 
     private fun assetHeaders(asset: MediaAsset, accountId: String?, includeClip: Boolean = false): List<HttpHeader> {
         val headers = asset.headers.filterNot {
-            it.name.equals("Cookie", true) || it.name.equals("Authorization", true) ||
-                (!includeClip && it.name.equals("X-Live-Clip-Url", true))
+            it.name.equals("Cookie", true) ||
+                it.name.equals("Authorization", true) ||
+                (isInternalAssetHeader(it.name) && !(includeClip && it.name.equals(INTERNAL_HEADER_LIVE_CLIP, true)))
         }
         val cookie = accountId?.let { cookieJar.getCookieHeaderForAccount(it, asset.url) }
         return if (cookie == null) headers else headers + HttpHeader("Cookie", cookie)
@@ -820,12 +871,31 @@ class DownloadRepository(private val appContext: Context) {
         assets: List<MediaAsset>,
         accountId: String? = null,
         stripAudio: Boolean = false,
+        extractAudioOnly: Boolean = false,
     ) {
         if (assets.isEmpty()) return
         scope.launch {
             var count = 0
             for (asset in assets) {
+                val slideTarget = assetYtdlpSlideTarget(asset)
+                if (slideTarget != null && asset.category == MediaCategory.VIDEO) {
+                    enqueueYtdlpSlide(
+                        asset = asset,
+                        sourceUrl = slideTarget.first,
+                        slideIndex = slideTarget.second,
+                        stripAudio = stripAudio,
+                        extractAudioOnly = extractAudioOnly,
+                        accountId = accountId,
+                    )
+                    count++
+                    continue
+                }
                 val mergedHeaders = assetHeaders(asset, accountId)
+                if (extractAudioOnly && asset.category == MediaCategory.VIDEO) {
+                    enqueueAudioFromNativeVideo(asset, mergedHeaders)
+                    count++
+                    continue
+                }
                 if (stripAudio && asset.category == MediaCategory.VIDEO) {
                     enqueueMutedNativeVideo(asset, mergedHeaders)
                     count++
@@ -845,6 +915,148 @@ class DownloadRepository(private val appContext: Context) {
                 DownloadForegroundService.start(appContext)
                 _messages.tryEmit("Queued $count item${if (count > 1) "s" else ""}")
             }
+        }
+    }
+
+    private fun enqueueYtdlpSlide(
+        asset: MediaAsset,
+        sourceUrl: String,
+        slideIndex: Int,
+        stripAudio: Boolean,
+        extractAudioOnly: Boolean,
+        accountId: String?,
+    ) {
+        val jobId = "ytdlp_${UUID.randomUUID()}"
+        val now = System.currentTimeMillis()
+        val option = when {
+            extractAudioOnly -> YtdlpFormatOption(
+                id = "${asset.id}_mp3",
+                label = "${asset.qualityLabel} (MP3)",
+                formatSelector = "ba/b",
+                category = MediaCategory.AUDIO,
+                audioFormat = "mp3",
+                audioBitrate = "192K",
+                isAudioOnly = true,
+            )
+            stripAudio -> YtdlpFormatOption(
+                id = "${asset.id}_muted",
+                label = "${asset.qualityLabel} (Muted)",
+                formatSelector = "bv*/bestvideo",
+                category = MediaCategory.VIDEO,
+            )
+            else -> YtdlpFormatOption(
+                id = asset.id,
+                label = asset.qualityLabel,
+                formatSelector = "bv*+ba/b",
+                category = MediaCategory.VIDEO,
+                estimatedSizeBytes = asset.sizeBytes?.toLong()?.takeIf { it > 0L },
+            )
+        }
+        val baseTitle = asset.filename.substringBeforeLast('.')
+        val displayName = when {
+            extractAudioOnly -> "${baseTitle}_audio.mp3"
+            stripAudio -> "${baseTitle}_muted.mp4"
+            else -> asset.filename
+        }
+        val initialItem = DownloadItem(
+            id = jobId,
+            url = sourceUrl,
+            filename = displayName,
+            mimeType = if (extractAudioOnly) "audio/mpeg" else "video/mp4",
+            category = if (extractAudioOnly) MediaCategory.AUDIO else MediaCategory.VIDEO,
+            savePath = File(ytdlpDir, jobId).absolutePath,
+            status = DownloadStatus.DOWNLOADING,
+            downloadedBytes = 0uL,
+            totalBytes = asset.sizeBytes?.takeIf { it > 0uL },
+            speedBps = 0uL,
+            activeSegments = 4u,
+            errorMessage = null,
+            createdAtMs = now,
+            updatedAtMs = now,
+        )
+        _ytdlpDownloads.update { listOf(initialItem) + it }
+        DownloadForegroundService.start(appContext)
+        launchHybrid(initialItem) { outputDir ->
+            cookieJar.withTemporaryCookies(accountId) { file ->
+                val req = YtdlpDownloadRequest(
+                    id = jobId,
+                    url = sourceUrl,
+                    title = displayName,
+                    option = option,
+                    allowPlaylist = true,
+                    playlistItemIndex = slideIndex,
+                    cookiesFile = file,
+                )
+                ytdlpEngine.download(req, outputDir) { prog ->
+                    _ytdlpDownloads.update { list ->
+                        list.map { item ->
+                            if (item.id == jobId && item.status == DownloadStatus.DOWNLOADING) {
+                                val newDl = prog.downloadedBytes.takeIf { it > 0L }?.toULong() ?: item.downloadedBytes
+                                val newTotal = if (prog.totalBytes > 0L) {
+                                    maxOf(item.totalBytes ?: 0uL, prog.totalBytes.toULong())
+                                } else {
+                                    item.totalBytes
+                                }
+                                item.copy(
+                                    downloadedBytes = newDl,
+                                    totalBytes = newTotal,
+                                    speedBps = prog.speedBps.toULong(),
+                                    updatedAtMs = System.currentTimeMillis(),
+                                )
+                            } else {
+                                item
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun enqueueAudioFromNativeVideo(asset: MediaAsset, headers: List<HttpHeader>) {
+        val jobId = "ytdlp_${UUID.randomUUID()}"
+        val now = System.currentTimeMillis()
+        val displayName = "${asset.filename.substringBeforeLast('.')}_audio.mp3"
+        val initialItem = DownloadItem(
+            id = jobId,
+            url = asset.url,
+            filename = displayName,
+            mimeType = "audio/mpeg",
+            category = MediaCategory.AUDIO,
+            savePath = File(ytdlpDir, jobId).absolutePath,
+            status = DownloadStatus.DOWNLOADING,
+            downloadedBytes = 0uL,
+            totalBytes = null,
+            speedBps = 0uL,
+            activeSegments = 1u,
+            errorMessage = null,
+            createdAtMs = now,
+            updatedAtMs = now,
+        )
+        _ytdlpDownloads.update { listOf(initialItem) + it }
+        DownloadForegroundService.start(appContext)
+        launchHybrid(initialItem) { outputDir ->
+            ytdlpEngine.downloadAudioFromVideo(
+                jobId = jobId,
+                filename = asset.filename,
+                url = asset.url,
+                headers = headers,
+                outputDir = outputDir,
+            ) { dl, total ->
+                _ytdlpDownloads.update { list ->
+                    list.map { item ->
+                        if (item.id == jobId && item.status == DownloadStatus.DOWNLOADING) {
+                            item.copy(
+                                downloadedBytes = dl.toULong(),
+                                totalBytes = total.takeIf { it > 0L }?.toULong(),
+                                updatedAtMs = System.currentTimeMillis(),
+                            )
+                        } else {
+                            item
+                        }
+                    }
+                }
+            }.map { listOf(it) }
         }
     }
 

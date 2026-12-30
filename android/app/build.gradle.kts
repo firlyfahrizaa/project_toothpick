@@ -12,11 +12,33 @@ android {
         applicationId = "com.toothpick.downloader"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
+
+        val requestedAbis = (project.findProperty("toothpick.abis") as? String)
+            ?.split(",")
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            ?: listOf("arm64-v8a", "x86_64")
 
         ndk {
-            abiFilters += listOf("arm64-v8a", "x86_64")
+            abiFilters += requestedAbis
+        }
+    }
+
+    signingConfigs {
+        create("release") {
+            val ksPath = System.getenv("TOOTHPICK_KEYSTORE_PATH")
+                ?: project.findProperty("TOOTHPICK_KEYSTORE_PATH")?.toString()
+            if (!ksPath.isNullOrBlank() && file(ksPath).exists()) {
+                storeFile = file(ksPath)
+                storePassword = System.getenv("TOOTHPICK_KEYSTORE_PASSWORD")
+                    ?: project.findProperty("TOOTHPICK_KEYSTORE_PASSWORD")?.toString()
+                keyAlias = System.getenv("TOOTHPICK_KEY_ALIAS")
+                    ?: project.findProperty("TOOTHPICK_KEY_ALIAS")?.toString()
+                keyPassword = System.getenv("TOOTHPICK_KEY_PASSWORD")
+                    ?: project.findProperty("TOOTHPICK_KEY_PASSWORD")?.toString()
+            }
         }
     }
 
@@ -24,10 +46,17 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            isDebuggable = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            val releaseSigning = signingConfigs.getByName("release")
+            signingConfig = if (releaseSigning.storeFile != null) {
+                releaseSigning
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 
@@ -56,6 +85,7 @@ android {
 
 dependencies {
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.runtime.compose)

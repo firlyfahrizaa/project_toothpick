@@ -15,10 +15,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Audiotrack
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
@@ -27,6 +31,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.RadioButton
@@ -36,7 +41,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -46,11 +53,24 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.toothpick.downloader.auth.LoginPlatform
 import com.toothpick.downloader.data.DownloadRepository
 import com.toothpick.downloader.data.HybridInspection
 import com.toothpick.downloader.hybrid.YtdlpFormatOption
+import com.toothpick.downloader.hybrid.assetThumbnailUrl
+import com.toothpick.downloader.hybrid.isCarouselItems
+import com.toothpick.downloader.ui.AssetThumbnailBox
+import com.toothpick.downloader.ui.ExtractionErrorCard
+import com.toothpick.downloader.ui.ExtractionErrorGuide
+import com.toothpick.downloader.ui.MediaPreviewDialog
+import com.toothpick.downloader.ui.MediaSnifferDialog
+import com.toothpick.downloader.ui.PreviewPayload
+import com.toothpick.downloader.ui.WebViewLoginDialog
+import com.toothpick.downloader.ui.buildPreviewPayloadForAssets
+import com.toothpick.downloader.ui.buildYtdlpPreviewPayload
 import com.toothpick.downloader.ui.theme.ToothpickTheme
 import uniffi.toothpick_core.MediaAsset
+import uniffi.toothpick_core.MediaCategory
 
 class ShareSheetActivity : ComponentActivity() {
 
@@ -98,12 +118,22 @@ private fun QuickShareBottomSheet(
     var activeAccountId by remember(url) { mutableStateOf<String?>(null) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     val selectedIds = remember { mutableStateListOf<String>() }
+    var nativeFilter by remember(url) { mutableStateOf<MediaCategory?>(null) }
+    var activePreview by remember(url) { mutableStateOf<PreviewPayload?>(null) }
+    var activeLoginPlatform by remember(url) { mutableStateOf<LoginPlatform?>(null) }
+    var showSniffer by remember(url) { mutableStateOf(false) }
+    var retryTrigger by remember(url) { mutableIntStateOf(0) }
+    val savedAccounts by repository.savedAccounts.collectAsState()
+    val urlPlatformKey = remember(url, savedAccounts) { repository.cookieJar.platformKeyForUrl(url) }
+    val urlPlatformAccounts = remember(urlPlatformKey, savedAccounts) {
+        if (urlPlatformKey != null) savedAccounts.filter { it.platformKey == urlPlatformKey } else emptyList()
+    }
     var ytdlpAudioMode by remember { mutableStateOf(false) }
     var selectedYtdlpOption by remember { mutableStateOf<YtdlpFormatOption?>(null) }
     var includeSubtitles by remember { mutableStateOf(false) }
     var allowPlaylist by remember { mutableStateOf(false) }
 
-    LaunchedEffect(url) {
+    LaunchedEffect(url, retryTrigger) {
         loading = true
         errorMsg = null
         repository.inspectHybridWithAccount(url)
@@ -113,10 +143,19 @@ private fun QuickShareBottomSheet(
                 when (res) {
                     is HybridInspection.Native -> {
                         selectedIds.clear()
+                        nativeFilter = null
                         val items = res.media.items
                         if (items.isNotEmpty()) {
-                            val allPhotos = items.all { !it.isAudioOnly && it.mimeType?.startsWith("image/") == true }
-                            if (allPhotos) selectedIds.addAll(items.map { it.id }) else selectedIds.add(items.first().id)
+                            val isCarousel = isCarouselItems(items)
+                            val allPhotos = items.all { it.category == MediaCategory.PHOTO }
+                            if (isCarousel) {
+                                val visual = items.filter { it.category != MediaCategory.AUDIO }
+                                selectedIds.addAll((if (visual.isNotEmpty()) visual else items).map { it.id })
+                            } else if (allPhotos) {
+                                selectedIds.addAll(items.map { it.id })
+                            } else {
+                                selectedIds.add(items.first().id)
+                            }
                         }
                     }
                     is HybridInspection.Ytdlp -> {
@@ -172,6 +211,19 @@ private fun QuickShareBottomSheet(
                 when (val result = inspection) {
                     is HybridInspection.Native -> {
                         val media = result.media
+                        val videos = media.items.filter { it.category == MediaCategory.VIDEO }
+                        val photos = media.items.filter { it.category == MediaCategory.PHOTO }
+                        val audios = media.items.filter { it.category == MediaCategory.AUDIO }
+                        val categoryCount = listOf(videos.isNotEmpty(), photos.isNotEmpty(), audios.isNotEmpty()).count { it }
+                        val visibleItems = if (nativeFilter != null && categoryCount > 1) {
+                            media.items.filter { it.category == nativeFilter }
+                        } else {
+                            media.items
+                        }
+                        val fallbackThumb = media.thumbnailUrl
+                            ?: media.items.firstNotNullOfOrNull { assetThumbnailUrl(it) }
+                        val isCarousel = isCarouselItems(media.items)
+
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -194,40 +246,92 @@ private fun QuickShareBottomSheet(
                             overflow = TextOverflow.Ellipsis,
                         )
 
-                        if (media.items.size > 1) {
+                        if (categoryCount > 1) {
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                item {
+                                    FilterChip(
+                                        selected = nativeFilter == null,
+                                        onClick = { nativeFilter = null },
+                                        label = { Text("All (${media.items.size})", maxLines = 1, softWrap = false) },
+                                    )
+                                }
+                                if (videos.isNotEmpty()) {
+                                    item {
+                                        FilterChip(
+                                            selected = nativeFilter == MediaCategory.VIDEO,
+                                            onClick = { nativeFilter = MediaCategory.VIDEO },
+                                            label = { Text("Videos (${videos.size})", maxLines = 1, softWrap = false) },
+                                        )
+                                    }
+                                }
+                                if (photos.isNotEmpty()) {
+                                    item {
+                                        FilterChip(
+                                            selected = nativeFilter == MediaCategory.PHOTO,
+                                            onClick = { nativeFilter = MediaCategory.PHOTO },
+                                            label = { Text("Photos (${photos.size})", maxLines = 1, softWrap = false) },
+                                        )
+                                    }
+                                }
+                                if (audios.isNotEmpty()) {
+                                    item {
+                                        FilterChip(
+                                            selected = nativeFilter == MediaCategory.AUDIO,
+                                            onClick = { nativeFilter = MediaCategory.AUDIO },
+                                            label = { Text("Audio (${audios.size})", maxLines = 1, softWrap = false) },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (visibleItems.size > 1) {
+                            val allVisibleSelected = visibleItems.all { it.id in selectedIds }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Text(
-                                    text = "${media.items.size} formats / items",
+                                    text = "${visibleItems.size} items",
                                     style = MaterialTheme.typography.labelLarge,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                                 TextButton(onClick = {
-                                    if (selectedIds.size == media.items.size) {
-                                        selectedIds.clear()
+                                    if (allVisibleSelected) {
+                                        visibleItems.forEach { selectedIds.remove(it.id) }
                                     } else {
-                                        selectedIds.clear()
-                                        selectedIds.addAll(media.items.map { it.id })
+                                        visibleItems.forEach { if (it.id !in selectedIds) selectedIds.add(it.id) }
                                     }
                                 }) {
-                                    Text(if (selectedIds.size == media.items.size) "Clear All" else "Select All")
+                                    Text(if (allVisibleSelected) "Clear" else "Select All")
                                 }
                             }
                         }
 
                         LazyColumn(
-                            modifier = Modifier.fillMaxWidth().height((media.items.size.coerceAtMost(4) * 62).dp),
+                            modifier = Modifier.fillMaxWidth().height((visibleItems.size.coerceAtMost(4) * 66).dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            items(media.items, key = { it.id }) { asset ->
+                            items(visibleItems, key = { it.id }) { asset ->
                                 AssetOptionRow(
                                     asset = asset,
                                     checked = asset.id in selectedIds,
                                     onToggle = {
                                         if (asset.id in selectedIds) selectedIds.remove(asset.id) else selectedIds.add(asset.id)
+                                    },
+                                    onPreview = if (asset.category != MediaCategory.FILE) {
+                                        {
+                                            val src = if (!isCarousel) media.items else visibleItems
+                                            buildPreviewPayloadForAssets(
+                                                title = media.title,
+                                                assets = src,
+                                                fallbackThumb = fallbackThumb,
+                                                targetAssetId = asset.id,
+                                            )?.let { activePreview = it }
+                                        }
+                                    } else {
+                                        null
                                     },
                                 )
                             }
@@ -264,8 +368,12 @@ private fun QuickShareBottomSheet(
                         val videoOpts = info.options.filter { !it.isAudioOnly }
                         val audioOpts = info.options.filter { it.isAudioOnly }
                         val visibleOpts = if (ytdlpAudioMode) audioOpts else videoOpts
+                        val hasPreview = info.previewQualities.isNotEmpty() ||
+                            !info.previewVideoUrl.isNullOrBlank() ||
+                            !info.thumbnailUrl.isNullOrBlank()
 
                         Row(
+                            modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
@@ -277,7 +385,26 @@ private fun QuickShareBottomSheet(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
                                 )
+                            } else {
+                                Spacer(Modifier.weight(1f))
+                            }
+                            if (hasPreview) {
+                                IconButton(
+                                    onClick = {
+                                        buildYtdlpPreviewPayload(info)?.let { activePreview = it }
+                                    },
+                                ) {
+                                    Icon(
+                                        imageVector = if (info.previewQualities.isNotEmpty() || !info.previewVideoUrl.isNullOrBlank()) {
+                                            Icons.Rounded.PlayArrow
+                                        } else {
+                                            Icons.Rounded.Visibility
+                                        },
+                                        contentDescription = "Preview",
+                                    )
+                                }
                             }
                         }
 
@@ -466,10 +593,23 @@ private fun QuickShareBottomSheet(
                     }
 
                     null -> {
-                        Text(
-                            text = errorMsg ?: "Unable to inspect link",
-                            color = MaterialTheme.colorScheme.error,
-                            style = MaterialTheme.typography.bodyMedium,
+                        val raw = errorMsg ?: "Unable to inspect link"
+                        val guidance = remember(url, raw, urlPlatformAccounts) {
+                            ExtractionErrorGuide.build(
+                                url = url,
+                                rawError = raw,
+                                hasSavedAccountForPlatform = urlPlatformAccounts.isNotEmpty(),
+                                savedAccountCountForPlatform = urlPlatformAccounts.size,
+                            )
+                        }
+                        ExtractionErrorCard(
+                            guidance = guidance,
+                            onSignInPlatform = { platform -> activeLoginPlatform = platform },
+                            onOpenSniffer = { showSniffer = true },
+                            onDownloadDirect = {
+                                repository.enqueue(url)
+                                onDismiss()
+                            },
                         )
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -477,15 +617,45 @@ private fun QuickShareBottomSheet(
                         ) {
                             TextButton(onClick = onDismiss) { Text("Close") }
                             Spacer(Modifier.width(8.dp))
-                            Button(onClick = {
-                                repository.enqueue(url)
-                                onDismiss()
-                            }) { Text("Download Direct") }
+                            FilledTonalButton(onClick = { retryTrigger++ }) { Text("Retry") }
                         }
                     }
                 }
             }
         }
+    }
+
+    if (showSniffer) {
+        MediaSnifferDialog(
+            initialUrl = url,
+            onDownloadSniffed = { res ->
+                repository.enqueueSniffed(res)
+                showSniffer = false
+                onDismiss()
+            },
+            onDismiss = { showSniffer = false },
+        )
+    }
+
+    activeLoginPlatform?.let { platform ->
+        WebViewLoginDialog(
+            platform = platform,
+            hasAuthCookies = { repository.cookieJar.hasAuthCookiesInWebView(platform) },
+            onSaveCookies = { detectedUsername ->
+                if (repository.saveWebViewCookies(platform, detectedUsername)) {
+                    activeLoginPlatform = null
+                    retryTrigger++
+                }
+            },
+            onDismiss = { activeLoginPlatform = null },
+        )
+    }
+
+    activePreview?.let { payload ->
+        MediaPreviewDialog(
+            payload = payload,
+            onDismiss = { activePreview = null },
+        )
     }
 }
 
@@ -494,6 +664,7 @@ private fun AssetOptionRow(
     asset: MediaAsset,
     checked: Boolean,
     onToggle: () -> Unit,
+    onPreview: (() -> Unit)? = null,
 ) {
     Surface(
         shape = RoundedCornerShape(14.dp),
@@ -506,11 +677,16 @@ private fun AssetOptionRow(
         modifier = Modifier.fillMaxWidth(),
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Checkbox(checked = checked, onCheckedChange = { onToggle() })
-            Spacer(Modifier.width(8.dp))
+            if (asset.category != MediaCategory.FILE) {
+                AssetThumbnailBox(asset = asset, onClick = onPreview)
+                Spacer(Modifier.width(10.dp))
+            } else {
+                Spacer(Modifier.width(8.dp))
+            }
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = asset.qualityLabel,
@@ -526,6 +702,18 @@ private fun AssetOptionRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+            }
+            if (onPreview != null) {
+                IconButton(onClick = onPreview) {
+                    Icon(
+                        imageVector = when (asset.category) {
+                            MediaCategory.VIDEO -> Icons.Rounded.PlayArrow
+                            MediaCategory.AUDIO -> Icons.Rounded.Audiotrack
+                            else -> Icons.Rounded.Visibility
+                        },
+                        contentDescription = "Preview ${asset.qualityLabel}",
+                    )
+                }
             }
         }
     }

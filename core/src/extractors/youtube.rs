@@ -613,8 +613,10 @@ pub fn parse_innertube_player(
         .and_then(Value::as_str)
         .map(ToString::to_string);
 
-    // Estimate best audio stream size (bytes) so muxed MP4 sizes include audio
+    // Estimate best audio stream size (bytes) and capture best playable audio URL for DASH preview
     let mut best_audio_bytes: u64 = 0;
+    let mut best_audio_url: Option<String> = None;
+    let mut best_audio_score: u64 = 0;
     if let Some(arr) = root.pointer("/streamingData/adaptiveFormats").and_then(Value::as_array) {
         for f in arr {
             let mime = f.get("mimeType").and_then(Value::as_str).unwrap_or("");
@@ -625,14 +627,23 @@ pub fn parse_innertube_player(
             if sz > best_audio_bytes {
                 best_audio_bytes = sz;
             }
+            if let Some(aurl) = f.get("url").and_then(Value::as_str).filter(|u| u.starts_with("http")) {
+                let mp4_bonus = if mime.contains("audio/mp4") { 10_000_000 } else { 0 };
+                let bitrate = f.get("bitrate").and_then(Value::as_u64).unwrap_or(0);
+                let score = mp4_bonus + bitrate;
+                if score >= best_audio_score {
+                    best_audio_score = score;
+                    best_audio_url = Some(aurl.to_string());
+                }
+            }
         }
     }
     if best_audio_bytes == 0 && duration_sec > 0 {
         best_audio_bytes = (128_000 * duration_sec) / 8;
     }
 
-    // Map (resolution_bucket, fps_tier) -> estimated total bytes (fps_tier: 60/50 for >35fps, 0 for <=35fps)
-    let mut bucket_sizes: BTreeMap<(u32, u32), u64> = BTreeMap::new();
+    // Map (resolution_bucket, fps_tier) -> (estimated_total_bytes, best_preview_url, is_muxed, preview_score)
+    let mut bucket_info: BTreeMap<(u32, u32), (u64, Option<String>, bool, u64)> = BTreeMap::new();
     let mut collect_formats = |ptr: &str, is_muxed: bool| {
         if let Some(arr) = root.pointer(ptr).and_then(Value::as_array) {
             for f in arr {
@@ -668,9 +679,29 @@ pub fn parse_innertube_player(
                     } else {
                         0
                     };
-                    let entry = bucket_sizes.entry((bucket, fps_tier)).or_insert(0);
-                    if total_sz > *entry {
-                        *entry = total_sz;
+                    let stream_url = f
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .filter(|u| u.starts_with("http"))
+                        .map(ToString::to_string);
+                    let mp4_bonus: u64 = if mime.contains("video/mp4") { 100_000_000 } else { 0 };
+                    let avc_bonus: u64 = if mime.contains("avc1") { 50_000_000 } else { 0 };
+                    let mux_bonus: u64 = if is_muxed { 200_000_000 } else { 0 };
+                    let bitrate = f.get("bitrate").and_then(Value::as_u64).unwrap_or(0);
+                    let score = mux_bonus + mp4_bonus + avc_bonus + bitrate;
+
+                    let entry = bucket_info
+                        .entry((bucket, fps_tier))
+                        .or_insert((0, None, false, 0));
+                    if total_sz > entry.0 {
+                        entry.0 = total_sz;
+                    }
+                    if let Some(u) = stream_url {
+                        if entry.1.is_none() || score > entry.3 {
+                            entry.1 = Some(u);
+                            entry.2 = is_muxed;
+                            entry.3 = score;
+                        }
                     }
                 }
             }
@@ -679,7 +710,7 @@ pub fn parse_innertube_player(
     collect_formats("/streamingData/adaptiveFormats", false);
     collect_formats("/streamingData/formats", true);
 
-    if bucket_sizes.is_empty() {
+    if bucket_info.is_empty() {
         return Err(EngineError::Network {
             detail: "No playable video formats returned by InnerTube".to_string(),
         });
@@ -693,7 +724,7 @@ pub fn parse_innertube_player(
     let dur_u32 = if duration_sec > 0 { Some(duration_sec as u32) } else { None };
 
     let mut items = Vec::new();
-    for ((h, fps_tier), est_bytes) in bucket_sizes.into_iter().rev() {
+    for ((h, fps_tier), (est_bytes, preview_url, is_muxed, _)) in bucket_info.into_iter().rev() {
         let fps_suffix = if fps_tier > 0 {
             format!("{}fps", fps_tier)
         } else {
@@ -723,6 +754,21 @@ pub fn parse_innertube_player(
         } else {
             format!("{}_{}p.mp4", base_name, h)
         };
+        let mut item_headers = Vec::new();
+        if let Some(purl) = preview_url {
+            item_headers.push(HttpHeader {
+                name: "X-Preview-Url".to_string(),
+                value: purl,
+            });
+            if !is_muxed {
+                if let Some(ref aurl) = best_audio_url {
+                    item_headers.push(HttpHeader {
+                        name: "X-Preview-Audio-Url".to_string(),
+                        value: aurl.clone(),
+                    });
+                }
+            }
+        }
         items.push(MediaAsset {
             id,
             url: source_url.to_string(),
@@ -734,7 +780,7 @@ pub fn parse_innertube_player(
             height: Some(h),
             size_bytes: if est_bytes > 0 { Some(est_bytes) } else { None },
             is_audio_only: false,
-            headers: Vec::new(),
+            headers: item_headers,
         });
     }
 

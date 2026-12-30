@@ -44,6 +44,7 @@ import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.VideoLibrary
+import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Badge
@@ -98,7 +99,9 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.toothpick.downloader.auth.LoginPlatform
@@ -109,6 +112,8 @@ import com.toothpick.downloader.formatBytes
 import com.toothpick.downloader.formatSpeed
 import com.toothpick.downloader.hybrid.YtdlpChannel
 import com.toothpick.downloader.hybrid.YtdlpFormatOption
+import com.toothpick.downloader.hybrid.assetThumbnailUrl
+import com.toothpick.downloader.hybrid.isCarouselItems
 import com.toothpick.downloader.storage.MediaStoreExporter
 import com.toothpick.downloader.update.AppUpdater
 import com.toothpick.downloader.update.ReleaseInfo
@@ -243,6 +248,7 @@ fun ToothpickAppUi(
                                 it.status == DownloadStatus.QUEUED
                         },
                         onOpenQueue = { currentTab = TopTab.QUEUE },
+                        onOpenSettings = { currentTab = TopTab.SETTINGS },
                     )
                     TopTab.QUEUE -> QueueScreen(
                         items = downloads.filter { it.status != DownloadStatus.COMPLETED },
@@ -297,11 +303,13 @@ private fun GrabScreen(
     repository: DownloadRepository,
     activeDownloads: List<DownloadItem>,
     onOpenQueue: () -> Unit,
+    onOpenSettings: () -> Unit,
 ) {
     val clipboard = LocalClipboardManager.current
     val grab by repository.grabState.collectAsState()
     var showSniffer by remember { mutableStateOf(false) }
     var activePreview by remember { mutableStateOf<PreviewPayload?>(null) }
+    var activeLoginPlatform by remember { mutableStateOf<LoginPlatform?>(null) }
 
     val urlInput = grab.urlInput
     val inspecting = grab.inspecting
@@ -317,6 +325,7 @@ private fun GrabScreen(
     val livePhotoDurationSec = grab.livePhotoDurationSec
     val livePhotoLoop = grab.livePhotoLoop
     val videoWithAudio = grab.videoWithAudio
+    val extractAudioFromVideo = grab.extractAudioFromVideo
     val activeAccountId = grab.activeAccountId
     val savedAccounts by repository.savedAccounts.collectAsState()
     val selectedAccountByPlatform by repository.selectedAccountByPlatform.collectAsState()
@@ -443,21 +452,24 @@ private fun GrabScreen(
                     }
 
                     if (extractError != null) {
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(
-                                text = extractError,
-                                color = MaterialTheme.colorScheme.error,
-                                style = MaterialTheme.typography.bodySmall,
+                        val guidance = remember(urlInput, extractError, urlPlatformAccounts) {
+                            ExtractionErrorGuide.build(
+                                url = urlInput,
+                                rawError = extractError,
+                                hasSavedAccountForPlatform = urlPlatformAccounts.isNotEmpty(),
+                                savedAccountCountForPlatform = urlPlatformAccounts.size,
                             )
-                            TextButton(
-                                onClick = {
-                                    repository.enqueue(urlInput)
-                                    repository.clearGrab()
-                                },
-                            ) {
-                                Text("Download Direct Anyway")
-                            }
                         }
+                        ExtractionErrorCard(
+                            guidance = guidance,
+                            onSignInPlatform = { platform -> activeLoginPlatform = platform },
+                            onOpenSniffer = { showSniffer = true },
+                            onOpenSettings = onOpenSettings,
+                            onDownloadDirect = {
+                                repository.enqueue(urlInput)
+                                repository.clearGrab()
+                            },
+                        )
                     }
                 }
             }
@@ -469,6 +481,7 @@ private fun GrabScreen(
                 val videos = media.items.filter { it.category == MediaCategory.VIDEO }
                 val photos = media.items.filter { it.category == MediaCategory.PHOTO }
                 val audios = media.items.filter { it.category == MediaCategory.AUDIO }
+                val isCarousel = isCarouselItems(media.items)
                 val categoryCount = listOf(videos.isNotEmpty(), photos.isNotEmpty(), audios.isNotEmpty()).count { it }
                 val visibleItems = if (nativeFilter != null && categoryCount > 1) {
                     media.items.filter { it.category == nativeFilter }
@@ -505,29 +518,46 @@ private fun GrabScreen(
                             }
 
                             val previewThumb = media.thumbnailUrl
-                                ?: photos.firstOrNull()?.url
-                            val previewVideo = videos.firstOrNull()?.url
-                            val previewHeaders = (videos.firstOrNull()?.headers
-                                ?: photos.firstOrNull()?.headers)?.filterNot { it.name.equals("X-Live-Clip-Url", true) }
-                                ?: emptyList()
+                                ?: media.items.firstNotNullOfOrNull { assetThumbnailUrl(it) }
+                            val previewHeaders = sanitizePreviewHeaders(
+                                (videos.firstOrNull()?.headers
+                                    ?: photos.firstOrNull()?.headers
+                                    ?: audios.firstOrNull()?.headers).orEmpty(),
+                            )
+                            val openPreviewForAsset: (MediaAsset?) -> Unit = { target ->
+                                val sourceItems = if (target != null && !isCarousel) media.items else visibleItems
+                                val payload = buildPreviewPayloadForAssets(
+                                    title = media.title,
+                                    assets = sourceItems,
+                                    fallbackThumb = previewThumb,
+                                    targetAssetId = target?.id,
+                                ) ?: previewThumb?.let { thumb ->
+                                    PreviewPayload(
+                                        title = media.title,
+                                        slides = listOf(
+                                            PreviewSlide(
+                                                title = media.title,
+                                                type = PreviewMediaType.PHOTO,
+                                                mediaUrl = thumb,
+                                                thumbnailUrl = thumb,
+                                                headers = previewHeaders,
+                                            ),
+                                        ),
+                                    )
+                                }
+                                if (payload != null) {
+                                    activePreview = payload
+                                }
+                            }
+
                             MediaPreviewBanner(
                                 thumbnailUrl = previewThumb,
-                                hasPlayableVideo = !previewVideo.isNullOrBlank(),
+                                hasPlayableVideo = videos.isNotEmpty(),
                                 photoCount = photos.size,
+                                videoCount = if (isCarousel) videos.size else if (videos.isNotEmpty()) 1 else 0,
+                                audioCount = audios.size,
                                 headers = previewHeaders,
-                                onOpenPreview = {
-                                    val imgs = if (photos.isNotEmpty()) {
-                                        photos.map { it.url }
-                                    } else {
-                                        listOfNotNull(previewThumb)
-                                    }
-                                    activePreview = PreviewPayload(
-                                        title = media.title,
-                                        imageUrls = imgs,
-                                        videoUrl = if (nativeFilter == MediaCategory.PHOTO && photos.isNotEmpty()) null else previewVideo,
-                                        headers = previewHeaders,
-                                    )
-                                },
+                                onOpenPreview = { openPreviewForAsset(null) },
                             )
 
                             if (!media.author.isNullOrBlank()) {
@@ -549,6 +579,26 @@ private fun GrabScreen(
                             val isTikTokPhotoPost = media.platform == Platform.TIK_TOK && photos.isNotEmpty()
                             if (categoryCount > 1 || isTikTokPhotoPost) {
                                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    if (categoryCount > 1) {
+                                        item {
+                                            FilterChip(
+                                                selected = !livePhotoMode && nativeFilter == null,
+                                                onClick = {
+                                                    val defaultAll = if (isCarousel) {
+                                                        val visual = media.items.filter { it.category != MediaCategory.AUDIO }
+                                                        (if (visual.isNotEmpty()) visual else media.items).map { it.id }.toSet()
+                                                    } else {
+                                                        null
+                                                    }
+                                                    repository.selectGrabNativeFilter(
+                                                        category = null,
+                                                        selectedIds = defaultAll,
+                                                    )
+                                                },
+                                                label = { Text("All (${media.items.size})", maxLines = 1, softWrap = false) },
+                                            )
+                                        }
+                                    }
                                     if (isTikTokPhotoPost) {
                                         item {
                                             FilterChip(
@@ -568,12 +618,23 @@ private fun GrabScreen(
                                             FilterChip(
                                                 selected = !livePhotoMode && nativeFilter == MediaCategory.VIDEO,
                                                 onClick = {
+                                                    val defaultVids = if (isCarousel) {
+                                                        videos.map { it.id }.toSet()
+                                                    } else {
+                                                        setOf(videos.first().id)
+                                                    }
                                                     repository.selectGrabNativeFilter(
                                                         MediaCategory.VIDEO,
-                                                        setOf(videos.first().id),
+                                                        defaultVids,
                                                     )
                                                 },
-                                                label = { Text("Video", maxLines = 1, softWrap = false) },
+                                                label = {
+                                                    Text(
+                                                        if (videos.size > 1 && isCarousel) "Videos (${videos.size})" else "Video",
+                                                        maxLines = 1,
+                                                        softWrap = false,
+                                                    )
+                                                },
                                             )
                                         }
                                     }
@@ -587,7 +648,13 @@ private fun GrabScreen(
                                                         photos.map { it.id }.toSet(),
                                                     )
                                                 },
-                                                label = { Text("Photos (${photos.size})", maxLines = 1, softWrap = false) },
+                                                label = {
+                                                    Text(
+                                                        if (photos.size > 1) "Photos (${photos.size})" else "Photo",
+                                                        maxLines = 1,
+                                                        softWrap = false,
+                                                    )
+                                                },
                                             )
                                         }
                                     }
@@ -598,15 +665,15 @@ private fun GrabScreen(
                                                 onClick = {
                                                     repository.selectGrabNativeFilter(
                                                         MediaCategory.AUDIO,
-                                                        setOf(audios.first().id),
+                                                        audios.map { it.id }.toSet(),
                                                     )
                                                 },
                                                 label = {
                                                     Text(
-                                                        if (media.platform == uniffi.toothpick_core.Platform.TIK_TOK) {
-                                                            "Sound Only"
-                                                        } else {
-                                                            "Audio Only"
+                                                        when {
+                                                            media.platform == Platform.TIK_TOK -> "Sound Only"
+                                                            audios.size > 1 -> "Audio (${audios.size})"
+                                                            else -> "Audio Only"
                                                         },
                                                         maxLines = 1,
                                                         softWrap = false,
@@ -618,21 +685,33 @@ private fun GrabScreen(
                                 }
                             }
 
-                            val isNonTikTokVideoMode = media.platform != uniffi.toothpick_core.Platform.TIK_TOK &&
+                            val hasSelectedVideo = media.items.any { it.category == MediaCategory.VIDEO && it.id in selectedIds }
+                            val isNonTikTokVideoMode = media.platform != Platform.TIK_TOK &&
                                 videos.isNotEmpty() &&
-                                (nativeFilter == null || nativeFilter == MediaCategory.VIDEO)
+                                (nativeFilter == MediaCategory.VIDEO || (nativeFilter == null && hasSelectedVideo))
                             if (isNonTikTokVideoMode) {
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    FilterChip(
-                                        selected = videoWithAudio,
-                                        onClick = { repository.setGrabVideoWithAudio(true) },
-                                        label = { Text("With Audio", maxLines = 1, softWrap = false) },
-                                    )
-                                    FilterChip(
-                                        selected = !videoWithAudio,
-                                        onClick = { repository.setGrabVideoWithAudio(false) },
-                                        label = { Text("No Audio (Muted)", maxLines = 1, softWrap = false) },
-                                    )
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    item {
+                                        FilterChip(
+                                            selected = videoWithAudio && !extractAudioFromVideo,
+                                            onClick = { repository.setGrabVideoAudioMode(withAudio = true, extractAudioOnly = false) },
+                                            label = { Text("With Audio", maxLines = 1, softWrap = false) },
+                                        )
+                                    }
+                                    item {
+                                        FilterChip(
+                                            selected = !videoWithAudio && !extractAudioFromVideo,
+                                            onClick = { repository.setGrabVideoAudioMode(withAudio = false, extractAudioOnly = false) },
+                                            label = { Text("No Audio (Muted)", maxLines = 1, softWrap = false) },
+                                        )
+                                    }
+                                    item {
+                                        FilterChip(
+                                            selected = extractAudioFromVideo,
+                                            onClick = { repository.setGrabVideoAudioMode(withAudio = true, extractAudioOnly = true) },
+                                            label = { Text("Extract MP3", maxLines = 1, softWrap = false) },
+                                        )
+                                    }
                                 }
                             }
 
@@ -711,7 +790,7 @@ private fun GrabScreen(
                                         if (allSelected) {
                                             repository.setGrabSelection(selectedIds - visibleItems.map { it.id }.toSet())
                                         } else {
-                                            repository.setGrabSelection(visibleItems.map { it.id }.toSet())
+                                            repository.setGrabSelection(selectedIds + visibleItems.map { it.id }.toSet())
                                         }
                                     }) {
                                         Text(if (visibleItems.all { it.id in selectedIds }) "Clear" else "Select All")
@@ -721,6 +800,7 @@ private fun GrabScreen(
 
                             visibleItems.forEach { asset ->
                                 val checked = asset.id in selectedIds
+                                val canPreview = asset.category != MediaCategory.FILE
                                 Surface(
                                     shape = RoundedCornerShape(12.dp),
                                     color = if (checked) {
@@ -739,6 +819,13 @@ private fun GrabScreen(
                                             checked = checked,
                                             onCheckedChange = { repository.toggleGrabSelection(asset.id) },
                                         )
+                                        if (isCarousel || asset.category != MediaCategory.FILE) {
+                                            AssetThumbnailBox(
+                                                asset = asset,
+                                                onClick = if (canPreview) ({ openPreviewForAsset(asset) }) else null,
+                                            )
+                                            Spacer(Modifier.width(10.dp))
+                                        }
                                         Column(modifier = Modifier.weight(1f)) {
                                             Text(
                                                 text = asset.qualityLabel,
@@ -755,12 +842,24 @@ private fun GrabScreen(
                                             )
                                         }
                                         asset.sizeBytes?.toLong()?.takeIf { it > 0L }?.let { sz ->
-                                            Spacer(Modifier.width(8.dp))
+                                            Spacer(Modifier.width(6.dp))
                                             Text(
                                                 text = formatBytes(sz),
                                                 style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             )
+                                        }
+                                        if (canPreview) {
+                                            IconButton(onClick = { openPreviewForAsset(asset) }) {
+                                                Icon(
+                                                    imageVector = when (asset.category) {
+                                                        MediaCategory.VIDEO -> Icons.Rounded.PlayArrow
+                                                        MediaCategory.AUDIO -> Icons.Rounded.Audiotrack
+                                                        else -> Icons.Rounded.Visibility
+                                                    },
+                                                    contentDescription = "Preview ${asset.qualityLabel}",
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -788,7 +887,8 @@ private fun GrabScreen(
                                             repository.enqueueAssets(
                                                 assets = chosen,
                                                 accountId = activeAccountId,
-                                                stripAudio = isNonTikTokVideoMode && !videoWithAudio,
+                                                stripAudio = isNonTikTokVideoMode && !videoWithAudio && !extractAudioFromVideo,
+                                                extractAudioOnly = isNonTikTokVideoMode && extractAudioFromVideo,
                                             )
                                             repository.clearGrab()
                                         }
@@ -802,7 +902,8 @@ private fun GrabScreen(
                                 Text(
                                     when {
                                         isTikTokPhotoPost && livePhotoMode -> "Download Live Photo (${livePhotoDurationSec}s MP4)"
-                                        nativeFilter == MediaCategory.AUDIO -> "Download Sound"
+                                        isNonTikTokVideoMode && extractAudioFromVideo -> "Extract MP3 (${selectedIds.size})"
+                                        nativeFilter == MediaCategory.AUDIO -> if (selectedIds.size > 1) "Download Audio (${selectedIds.size})" else "Download Audio"
                                         nativeFilter == MediaCategory.PHOTO && selectedIds.size > 1 -> "Download ${selectedIds.size} Photos"
                                         else -> "Download (${selectedIds.size})"
                                     },
@@ -855,14 +956,11 @@ private fun GrabScreen(
 
                             MediaPreviewBanner(
                                 thumbnailUrl = info.thumbnailUrl,
-                                hasPlayableVideo = !info.previewVideoUrl.isNullOrBlank(),
+                                hasPlayableVideo = info.previewQualities.isNotEmpty() || !info.previewVideoUrl.isNullOrBlank(),
                                 photoCount = 0,
+                                headers = info.previewHeaders,
                                 onOpenPreview = {
-                                    activePreview = PreviewPayload(
-                                        title = info.title,
-                                        imageUrls = listOfNotNull(info.thumbnailUrl),
-                                        videoUrl = info.previewVideoUrl,
-                                    )
+                                    buildYtdlpPreviewPayload(info)?.let { activePreview = it }
                                 },
                             )
 
@@ -1143,6 +1241,20 @@ private fun GrabScreen(
         MediaPreviewDialog(
             payload = payload,
             onDismiss = { activePreview = null },
+        )
+    }
+
+    activeLoginPlatform?.let { platform ->
+        WebViewLoginDialog(
+            platform = platform,
+            hasAuthCookies = { repository.cookieJar.hasAuthCookiesInWebView(platform) },
+            onSaveCookies = { detectedUsername ->
+                if (repository.saveWebViewCookies(platform, detectedUsername)) {
+                    activeLoginPlatform = null
+                    repository.checkGrabLink()
+                }
+            },
+            onDismiss = { activeLoginPlatform = null },
         )
     }
 }
@@ -1837,7 +1949,7 @@ private fun SettingsScreen(repository: DownloadRepository) {
             }
         }
 
-        item {
+        item(key = "settings_info") {
             Surface(
                 shape = RoundedCornerShape(18.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -1857,6 +1969,36 @@ private fun SettingsScreen(repository: DownloadRepository) {
                         supportingContent = { Text("Material 3 Expressive · Dynamic Color (System Light/Dark)") },
                     )
                 }
+            }
+        }
+
+        item(key = "settings_footer") {
+            val uriHandler = LocalUriHandler.current
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 8.dp, bottom = 16.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Made with ❤️ by ",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    text = "firlyfahriza",
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontWeight = FontWeight.SemiBold,
+                        textDecoration = TextDecoration.Underline,
+                    ),
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier
+                        .clickable {
+                            runCatching { uriHandler.openUri("https://github.com/firlyfahrizaa") }
+                        }
+                        .padding(vertical = 4.dp, horizontal = 2.dp),
+                )
             }
         }
     }
@@ -1933,13 +2075,24 @@ private fun contentSummaryLabel(items: List<MediaAsset>): String {
     val videos = items.count { it.category == MediaCategory.VIDEO }
     val photos = items.count { it.category == MediaCategory.PHOTO }
     val audios = items.count { it.category == MediaCategory.AUDIO }
+    val isCarousel = isCarouselItems(items)
+    val parts = mutableListOf<String>()
+    if (videos > 0) {
+        parts.add(if (videos > 1 && isCarousel) "$videos Videos" else "Video")
+    }
+    if (photos > 0) {
+        parts.add(if (photos > 1) "$photos Photos" else "Photo")
+    }
+    if (audios > 0) {
+        parts.add(if (audios > 1) "$audios Audio" else "Audio")
+    }
+    if (parts.isEmpty()) return "File"
     return when {
-        photos > 0 && audios > 0 -> "Photo Slideshow ($photos) + Sound"
-        photos > 0 -> if (photos > 1) "Photos ($photos)" else "Photo"
-        videos > 0 && audios > 0 -> "Video + Sound"
-        videos > 0 -> "Video"
-        audios > 0 -> "Sound / Audio"
-        else -> "File"
+        isCarousel && (videos > 0 && photos > 0) -> "Carousel · ${parts.joinToString(", ")}"
+        isCarousel && videos > 1 -> "Carousel · ${parts.joinToString(" + ")}"
+        photos > 0 && audios > 0 -> "Photo Slideshow ($photos) + Audio"
+        photos > 1 -> "Photos ($photos)"
+        else -> parts.joinToString(" + ")
     }
 }
 
