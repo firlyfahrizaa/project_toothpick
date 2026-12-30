@@ -118,14 +118,6 @@ class DownloadRepository(private val appContext: Context) {
     private val _grabState = MutableStateFlow(GrabUiState())
     val grabState: StateFlow<GrabUiState> = _grabState
 
-    fun prewarmYtdlp() {
-        scope.launch {
-            ytdlpEngine.ensureInitialized()
-            // Non-blocking background update from bundled 2025.11.12 to latest yt-dlp
-            ytdlpEngine.refreshBinaryIfOutdated(force = false)
-        }
-    }
-
     fun updateGrabUrl(url: String) {
         _grabState.update { cur ->
             if (cur.urlInput == url) cur
@@ -372,7 +364,7 @@ class DownloadRepository(private val appContext: Context) {
 
             var lastError: Throwable? = null
             for (accountId in attempts) {
-                val cookieHeader = accountId?.let { cookieJar.getCookieHeaderForAccount(it) }
+                val cookieHeader = accountId?.let { cookieJar.getCookieHeaderForAccount(it, trimmed) }
                 val extractHeaders = if (!cookieHeader.isNullOrBlank()) {
                     listOf(HttpHeader("Cookie", cookieHeader))
                 } else {
@@ -397,8 +389,9 @@ class DownloadRepository(private val appContext: Context) {
                     continue
                 }
                 // Fallback to yt-dlp for playlists, authenticated private posts (via cookies), & 1000+ sites
-                val cookiesFile = accountId?.let { cookieJar.materializeTempCookieFileForAccount(it) }
-                val ytRes = ytdlpEngine.inspect(trimmed, cookiesFile)
+                val ytRes = cookieJar.withTemporaryCookies(accountId) { file ->
+                    ytdlpEngine.inspect(trimmed, file)
+                }
                 val info = ytRes.getOrNull()
                 if (info != null && info.options.isNotEmpty()) {
                     return@withContext Result.success(HybridInspection.Ytdlp(info) to accountId)
@@ -659,36 +652,38 @@ class DownloadRepository(private val appContext: Context) {
         _messages.tryEmit("Started: ${effectiveOption.label}")
 
         scope.launch {
-            val req = YtdlpDownloadRequest(
-                id = jobId,
-                url = info.sourceUrl,
-                title = if (!option.isAudioOnly && !includeAudio) "${info.title} (Muted)" else info.title,
-                option = effectiveOption,
-                includeSubtitles = includeSubtitles,
-                allowPlaylist = allowPlaylist,
-                cookiesFile = accountId?.let { cookieJar.materializeTempCookieFileForAccount(it) }
-                    ?: cookieJar.materializeTempCookieFile(info.sourceUrl),
-                playerClientArg = info.playerClientArg,
-            )
-            val result = ytdlpEngine.download(req, ytdlpDir) { prog ->
-                _ytdlpDownloads.update { list ->
-                    list.map { item ->
-                        if (item.id == jobId) {
-                            val newDl = prog.downloadedBytes.takeIf { it > 0L }?.toULong() ?: item.downloadedBytes
-                            val newTotal = if (prog.totalBytes > 0L) {
-                                maxOf(item.totalBytes ?: 0uL, prog.totalBytes.toULong())
+            val selected = accountId ?: cookieJar.candidateAccountsForUrl(info.sourceUrl).firstOrNull()?.id
+            val result = cookieJar.withTemporaryCookies(selected) { file ->
+                val req = YtdlpDownloadRequest(
+                    id = jobId,
+                    url = info.sourceUrl,
+                    title = if (!option.isAudioOnly && !includeAudio) "${info.title} (Muted)" else info.title,
+                    option = effectiveOption,
+                    includeSubtitles = includeSubtitles,
+                    allowPlaylist = allowPlaylist,
+                    cookiesFile = file,
+                    playerClientArg = info.playerClientArg,
+                )
+                ytdlpEngine.download(req, ytdlpDir) { prog ->
+                    _ytdlpDownloads.update { list ->
+                        list.map { item ->
+                            if (item.id == jobId) {
+                                val newDl = prog.downloadedBytes.takeIf { it > 0L }?.toULong() ?: item.downloadedBytes
+                                val newTotal = if (prog.totalBytes > 0L) {
+                                    maxOf(item.totalBytes ?: 0uL, prog.totalBytes.toULong())
+                                } else {
+                                    item.totalBytes
+                                }
+                                item.copy(
+                                    status = DownloadStatus.DOWNLOADING,
+                                    downloadedBytes = newDl,
+                                    totalBytes = newTotal,
+                                    speedBps = prog.speedBps.toULong(),
+                                    updatedAtMs = System.currentTimeMillis(),
+                                )
                             } else {
-                                item.totalBytes
+                                item
                             }
-                            item.copy(
-                                status = DownloadStatus.DOWNLOADING,
-                                downloadedBytes = newDl,
-                                totalBytes = newTotal,
-                                speedBps = prog.speedBps.toULong(),
-                                updatedAtMs = System.currentTimeMillis(),
-                            )
-                        } else {
-                            item
                         }
                     }
                 }
@@ -795,8 +790,8 @@ class DownloadRepository(private val appContext: Context) {
             val res = ytdlpEngine.renderLivePhotoVideo(
                 jobId = jobId,
                 title = title,
-                photos = photos.map { it.url to it.headers },
-                audio = audio?.let { it.url to it.headers },
+                photos = photos.map { it.url to assetHeaders(it) },
+                audio = audio?.let { it.url to assetHeaders(it) },
                 durationSec = dur,
                 outputDir = ytdlpDir,
                 loopContinuous = loopContinuous,
@@ -860,9 +855,15 @@ class DownloadRepository(private val appContext: Context) {
         }
     }
 
-    fun enqueueAsset(asset: MediaAsset) {
-        enqueue(asset.url, asset.filename, asset.headers)
+    private fun assetHeaders(asset: MediaAsset, accountId: String? = null): List<HttpHeader> {
+        // Extractors may copy the page headers to a different CDN. Re-scope cookies to the actual file.
+        val headers = asset.headers.filterNot { it.name.equals("Cookie", true) }
+        val cookie = if (accountId != null) cookieJar.getCookieHeaderForAccount(accountId, asset.url)
+            else cookieJar.getCookieHeaderForUrl(asset.url)
+        return if (cookie == null) headers else headers + HttpHeader("Cookie", cookie)
     }
+
+    fun enqueueAsset(asset: MediaAsset) = enqueueAssets(listOf(asset))
 
     fun enqueueAssets(
         assets: List<MediaAsset>,
@@ -873,15 +874,7 @@ class DownloadRepository(private val appContext: Context) {
         scope.launch {
             var count = 0
             for (asset in assets) {
-                val mergedHeaders = if (asset.headers.none { it.name.equals("Cookie", ignoreCase = true) } &&
-                    !asset.url.contains("lookaside.fbsbx.com", ignoreCase = true)
-                ) {
-                    val cookie = accountId?.let { cookieJar.getCookieHeaderForAccount(it) }
-                        ?: cookieJar.getCookieHeaderForUrl(asset.url)
-                    if (!cookie.isNullOrBlank()) asset.headers + HttpHeader("Cookie", cookie) else asset.headers
-                } else {
-                    asset.headers
-                }
+                val mergedHeaders = assetHeaders(asset, accountId)
                 if (stripAudio && asset.category == MediaCategory.VIDEO) {
                     enqueueMutedNativeVideo(asset, mergedHeaders)
                     count++
@@ -1008,7 +1001,7 @@ class DownloadRepository(private val appContext: Context) {
                             url = best.url,
                             filenameOverride = best.filename,
                             saveDir = stagingDir.absolutePath,
-                            headers = best.headers,
+                            headers = assetHeaders(best),
                         )
                     }.onSuccess { queued++ }
                 } else {
@@ -1032,7 +1025,9 @@ class DownloadRepository(private val appContext: Context) {
             return
         }
         scope.launch {
-            val mergedHeaders = if (headers.none { it.name.equals("Cookie", ignoreCase = true) }) {
+            val mergedHeaders = if (!trimmed.startsWith("https://", ignoreCase = true)) {
+                headers.filterNot { it.name.equals("Cookie", true) || it.name.equals("Authorization", true) }
+            } else if (headers.none { it.name.equals("Cookie", ignoreCase = true) }) {
                 val cookie = cookieJar.getCookieHeaderForUrl(trimmed)
                 if (!cookie.isNullOrBlank()) headers + HttpHeader("Cookie", cookie) else headers
             } else {
@@ -1094,6 +1089,7 @@ class DownloadRepository(private val appContext: Context) {
         scope.launch {
             runCatching { engine.resume(id) }
                 .onSuccess { DownloadForegroundService.start(appContext) }
+                .onFailure { _messages.tryEmit(it.message ?: "Could not resume. Check the link again.") }
         }
     }
 

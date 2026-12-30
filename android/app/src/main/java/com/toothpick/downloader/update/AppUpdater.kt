@@ -21,7 +21,7 @@ data class ReleaseInfo(
 object AppUpdater {
 
     // Default GitHub repository slug (overrideable if forked)
-    private const val DEFAULT_REPO = "toothpick-app/toothpick"
+    private const val DEFAULT_REPO = "firlyfahrizaa/project_toothpick"
 
     fun currentVersionName(context: Context): String {
         return runCatching {

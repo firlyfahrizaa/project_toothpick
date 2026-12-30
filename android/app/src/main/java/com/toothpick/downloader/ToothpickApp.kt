@@ -10,7 +10,6 @@ class ToothpickApp : Application() {
     override fun onCreate() {
         super.onCreate()
         repository = DownloadRepository(this)
-        repository.prewarmYtdlp()
     }
 }
 

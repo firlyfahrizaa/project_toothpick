@@ -189,7 +189,6 @@ class YtdlpEngine(private val appContext: Context) {
                         addOption("--ignore-no-formats-error")
                         addOption("--no-warnings")
                         addOption("--no-update")
-                        addOption("--no-check-certificates")
                         addOption("--socket-timeout", "8")
                         if (isExplicitPlaylist) {
                             addOption("--flat-playlist")
@@ -316,7 +315,6 @@ class YtdlpEngine(private val appContext: Context) {
                     addOption("--no-mtime")
                     addOption("--no-update")
                     addOption("--no-warnings")
-                    addOption("--no-check-certificates")
                     addOption("--newline")
                     addOption(
                         "--progress-template",

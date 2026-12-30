@@ -118,6 +118,8 @@ class CookieJarManager(private val appContext: Context) {
     val savedPlatforms: StateFlow<Set<String>> = _savedPlatforms.asStateFlow()
 
     init {
+        // A killed process cannot run the finally block below.
+        removeTempCookies()
         loadAndMigrate()
     }
 
@@ -403,7 +405,7 @@ class CookieJarManager(private val appContext: Context) {
 
     fun deleteAccount(accountId: String) {
         accountFile(accountId).delete()
-        File(appContext.cacheDir, "toothpick_cookies_$accountId.txt").delete()
+        removeTempCookies(accountId)
         val nextAccounts = _accounts.value.filterNot { it.id == accountId }
         val nextSelected = _selectedAccountByPlatform.value.filterValues { it != accountId }
         publish(nextAccounts, nextSelected)
@@ -434,41 +436,43 @@ class CookieJarManager(private val appContext: Context) {
         }
     }
 
-    fun getCookieHeaderForAccount(accountId: String): String? {
-        val netscape = readNetscapeForAccount(accountId) ?: return null
-        val pairs = mutableListOf<String>()
-        for (line in netscape.lines()) {
-            if (line.isBlank() || line.startsWith("#")) continue
-            val cols = line.split('\t')
-            if (cols.size >= 7) {
-                pairs.add("${cols[5]}=${cols[6]}")
-            }
-        }
-        return pairs.takeIf { it.isNotEmpty() }?.joinToString("; ")
-    }
-
-    fun materializeTempCookieFileForAccount(accountId: String): File? {
-        val netscape = readNetscapeForAccount(accountId) ?: return null
-        val tmp = File(appContext.cacheDir, "toothpick_cookies_$accountId.txt")
-        tmp.writeText(netscape, Charsets.UTF_8)
-        return tmp
-    }
+    fun getCookieHeaderForAccount(accountId: String, url: String): String? =
+        readNetscapeForAccount(accountId)?.let { scopedCookieHeader(it, url) }
 
     fun getCookieHeaderForUrl(url: String): String? {
         val acc = candidateAccountsForUrl(url).firstOrNull() ?: return null
-        return getCookieHeaderForAccount(acc.id)
+        return getCookieHeaderForAccount(acc.id, url)
     }
 
-    fun materializeTempCookieFile(url: String): File? {
-        val acc = candidateAccountsForUrl(url).firstOrNull() ?: return null
-        return materializeTempCookieFileForAccount(acc.id)
+    suspend fun <T> withTemporaryCookies(accountId: String?, block: suspend (File?) -> Result<T>): Result<T> {
+        if (accountId == null) return block(null)
+        val netscape = readNetscapeForAccount(accountId)
+            ?: return Result.failure(IllegalStateException("Account unavailable. Check the link again."))
+        var tmp: File? = null
+        return try {
+            tmp = File.createTempFile("toothpick_cookies_${accountId}_", ".txt", appContext.cacheDir)
+            tmp.writeText(netscape, Charsets.UTF_8)
+            block(tmp)
+        } catch (e: java.io.IOException) {
+            Result.failure(e)
+        } finally {
+            tmp?.delete()
+        }
+    }
+
+    private fun removeTempCookies(accountId: String? = null) {
+        appContext.cacheDir.listFiles()?.filter {
+            it.name.startsWith("toothpick_cookies_") && it.name.endsWith(".txt") &&
+                (accountId == null || it.name == "toothpick_cookies_$accountId.txt" ||
+                    it.name.startsWith("toothpick_cookies_${accountId}_"))
+        }?.forEach { it.delete() }
     }
 
     fun clearPlatform(platformKey: String) {
         val toDelete = _accounts.value.filter { it.platformKey == platformKey }
         for (acc in toDelete) {
             accountFile(acc.id).delete()
-            File(appContext.cacheDir, "toothpick_cookies_${acc.id}.txt").delete()
+            removeTempCookies(acc.id)
         }
         val nextAccounts = _accounts.value.filterNot { it.platformKey == platformKey }
         val nextSelected = _selectedAccountByPlatform.value - platformKey
@@ -477,9 +481,7 @@ class CookieJarManager(private val appContext: Context) {
 
     fun clearAll() {
         cookieDir.listFiles()?.forEach { it.delete() }
-        appContext.cacheDir.listFiles()
-            ?.filter { it.name.startsWith("toothpick_cookies_") }
-            ?.forEach { it.delete() }
+        removeTempCookies()
         runCatching {
             CookieManager.getInstance().removeAllCookies(null)
             CookieManager.getInstance().flush()
