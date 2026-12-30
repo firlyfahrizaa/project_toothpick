@@ -1,0 +1,128 @@
+name: Build & Publish Android Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.2.0)"
+        required: true
+        default: "v0.2.0"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine release tag
+        id: tag
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "name=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+
+      - name: Setup Android SDK & NDK 28
+        shell: bash
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+
+      - name: Setup Rust & cargo-ndk
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            core/target/
+          key: cargo-release-${{ runner.os }}-${{ hashFiles('core/Cargo.lock') }}
+
+      - name: Install cargo-ndk
+        shell: bash
+        run: |
+          if ! command -v cargo-ndk >/dev/null 2>&1; then
+            cargo install cargo-ndk --locked
+          fi
+
+      - name: Run Rust unit tests
+        shell: bash
+        run: cargo test --locked --manifest-path core/Cargo.toml --lib
+
+      - name: Build Rust arm64-v8a release library & UniFFI Kotlin bindings
+        shell: bash
+        run: |
+          mkdir -p android/app/src/main/jniLibs android/app/src/main/java
+          (cd core && cargo ndk --platform 26 -o ../android/app/src/main/jniLibs -t arm64-v8a build --release)
+          chmod +x scripts/build_rust.sh
+          ./scripts/build_rust.sh --bindings-only
+
+      - name: Run Android release unit tests & build arm64-v8a Release APK
+        working-directory: android
+        env:
+          TOOTHPICK_KEYSTORE_PATH: ${{ secrets.TOOTHPICK_KEYSTORE_PATH }}
+          TOOTHPICK_KEYSTORE_PASSWORD: ${{ secrets.TOOTHPICK_KEYSTORE_PASSWORD }}
+          TOOTHPICK_KEY_ALIAS: ${{ secrets.TOOTHPICK_KEY_ALIAS }}
+          TOOTHPICK_KEY_PASSWORD: ${{ secrets.TOOTHPICK_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:testReleaseUnitTest :app:assembleRelease -Ptoothpick.abis=arm64-v8a --no-daemon
+
+      - name: Prepare Release APK & SHA-256
+        id: artifact
+        shell: bash
+        run: |
+          TAG="${{ steps.tag.outputs.name }}"
+          APK_NAME="Toothpick-${TAG}-arm64-v8a-release.apk"
+          cp android/app/build/outputs/apk/release/app-release.apk "$APK_NAME"
+          SHA=$(sha256sum "$APK_NAME" | awk '{print $1}')
+          SIZE=$(du -h "$APK_NAME" | awk '{print $1}')
+          echo "apk_name=$APK_NAME" >> "$GITHUB_OUTPUT"
+          echo "sha256=$SHA" >> "$GITHUB_OUTPUT"
+          echo "size=$SIZE" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          TAG="${{ steps.tag.outputs.name }}"
+          APK_NAME="${{ steps.artifact.outputs.apk_name }}"
+          SHA="${{ steps.artifact.outputs.sha256 }}"
+          SIZE="${{ steps.artifact.outputs.size }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK_NAME" --clobber
+          else
+            gh release create "$TAG" "$APK_NAME" \
+              --target main \
+              --title "Toothpick ${TAG}" \
+              --generate-notes \
+              --notes-start-tag "" \
+              --notes "### Android Release (\`arm64-v8a\`)
+          - **File:** \`${APK_NAME}\` (${SIZE})
+          - **SHA-256:** \`${SHA}\`
+          - Built with Rust Core (\`opt-level = z\`, LTO, stripped) + R8 minification & resource shrinking."
+          fi
