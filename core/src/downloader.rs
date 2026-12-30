@@ -278,7 +278,8 @@ impl LiveSegment {
 }
 
 pub struct DownloadCallbacks {
-    pub on_progress: Box<dyn Fn(u64, Option<u64>, u64, u32, Option<Vec<SegmentSnapshot>>) + Send + Sync>,
+    pub on_progress:
+        Box<dyn Fn(u64, Option<u64>, u64, u32, Option<Vec<SegmentSnapshot>>) + Send + Sync>,
 }
 
 pub async fn download_file(
@@ -330,12 +331,28 @@ pub async fn download_file(
         url,
         save_path,
         total_bytes,
-        accept_ranges,
+        accept_ranges && resume_segments.is_none(),
         hdr_map,
         cancel,
         callbacks,
     )
     .await
+}
+
+fn valid_snapshot(snaps: &mut [SegmentSnapshot], total: u64) -> bool {
+    snaps.sort_unstable_by_key(|s| s.start);
+    let mut next = 0;
+    for s in snaps {
+        if s.start != next
+            || s.end < s.start
+            || s.end >= total
+            || !(s.start..=s.end + 1).contains(&s.current)
+        {
+            return false;
+        }
+        next = s.end + 1;
+    }
+    next == total && total > 0
 }
 
 async fn download_segmented(
@@ -371,8 +388,10 @@ async fn download_segmented(
     }
     drop(file);
 
+    let resume_segments = resume_segments
+        .and_then(|mut snaps| valid_snapshot(&mut snaps, total_bytes).then_some(snaps));
     let initial_segments: Vec<Arc<LiveSegment>> = match resume_segments {
-        Some(snaps) if !snaps.is_empty() => snaps
+        Some(snaps) if meta.len() == total_bytes => snaps
             .into_iter()
             .map(|s| {
                 Arc::new(LiveSegment {
@@ -525,6 +544,7 @@ async fn download_segmented(
 
     // If CDN ignored Range (returned 200 OK or mismatched Content-Range), fall back to clean single-stream
     if range_unsupported.load(Ordering::Acquire) && !cancel.is_cancelled() {
+        (callbacks.on_progress)(0, Some(total_bytes), 0, 1, Some(Vec::new()));
         let _ = tokio::fs::remove_file(&save_path).await;
         return download_single_stream(
             client,
@@ -550,10 +570,17 @@ async fn download_segmented(
         return Err(err);
     }
 
+    if !cancel.is_cancelled() && !segments.lock().is_ok_and(|g| g.iter().all(|s| s.is_done())) {
+        return Err(EngineError::Network {
+            detail: "Incomplete segmented download".into(),
+        });
+    }
     Ok(final_bytes)
 }
 
-fn acquire_or_steal_segment(segments: &Arc<Mutex<Vec<Arc<LiveSegment>>>>) -> Option<Arc<LiveSegment>> {
+fn acquire_or_steal_segment(
+    segments: &Arc<Mutex<Vec<Arc<LiveSegment>>>>,
+) -> Option<Arc<LiveSegment>> {
     let mut guard = segments.lock().ok()?;
 
     // 1. Pick any unclaimed incomplete segment
@@ -698,7 +725,10 @@ async fn download_segment_with_retries(
         };
 
         match resp {
-            Ok(r) if r.status() == StatusCode::TOO_MANY_REQUESTS || r.status() == StatusCode::SERVICE_UNAVAILABLE => {
+            Ok(r)
+                if r.status() == StatusCode::TOO_MANY_REQUESTS
+                    || r.status() == StatusCode::SERVICE_UNAVAILABLE =>
+            {
                 // Adaptive concurrency backoff: retire extra workers if > 1 active
                 if active_workers.load(Ordering::Acquire) > 1 {
                     return Ok(WorkerOutcome::BackoffRetire);
@@ -714,20 +744,16 @@ async fn download_segment_with_retries(
             }
             Ok(r) if r.status() == StatusCode::PARTIAL_CONTENT || r.status().is_success() => {
                 // Guard against CDNs that ignore Range and return 200 OK from byte 0
-                if r.status() != StatusCode::PARTIAL_CONTENT && start_offset > 0 {
+                if r.status() != StatusCode::PARTIAL_CONTENT {
                     return Ok(WorkerOutcome::RangeUnsupported);
                 }
-                if r.status() == StatusCode::PARTIAL_CONTENT {
-                    if let Some(cr_start) = r
-                        .headers()
-                        .get(CONTENT_RANGE)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(parse_content_range_start)
-                    {
-                        if cr_start != start_offset {
-                            return Ok(WorkerOutcome::RangeUnsupported);
-                        }
-                    }
+                if r.headers()
+                    .get(CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_content_range_start)
+                    != Some(start_offset)
+                {
+                    return Ok(WorkerOutcome::RangeUnsupported);
                 }
                 file.seek(SeekFrom::Start(start_offset))
                     .await
@@ -772,12 +798,9 @@ async fn download_segment_with_retries(
                         &bytes[..]
                     };
 
-                    writer
-                        .write_all(slice)
-                        .await
-                        .map_err(|e| EngineError::Io {
-                            detail: e.to_string(),
-                        })?;
+                    writer.write_all(slice).await.map_err(|e| EngineError::Io {
+                        detail: e.to_string(),
+                    })?;
                     let written = slice.len() as u64;
                     cur += written;
                     seg.current.store(cur, Ordering::Release);
@@ -866,6 +889,17 @@ async fn download_single_stream(
     }
 
     let mut downloaded = if resp.status() == StatusCode::PARTIAL_CONTENT {
+        let range = resp
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok());
+        if range.and_then(parse_content_range_start) != Some(resume_offset)
+            || (total_bytes.is_some() && range.and_then(parse_content_range_total) != total_bytes)
+        {
+            return Err(EngineError::Network {
+                detail: "Invalid resume Content-Range".into(),
+            });
+        }
         resume_offset
     } else {
         0
@@ -931,6 +965,11 @@ async fn download_single_stream(
     writer.flush().await.map_err(|e| EngineError::Io {
         detail: e.to_string(),
     })?;
+    if total_bytes.is_some_and(|expected| downloaded != expected) {
+        return Err(EngineError::Network {
+            detail: "Response size differs from probe".into(),
+        });
+    }
     (callbacks.on_progress)(downloaded, total_bytes, 0, 0, None);
     Ok(downloaded)
 }
@@ -940,10 +979,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rejects_stale_or_overlapping_resume_ranges() {
+        let mut parts = [
+            SegmentSnapshot {
+                start: 5,
+                end: 9,
+                current: 10,
+            },
+            SegmentSnapshot {
+                start: 0,
+                end: 4,
+                current: 2,
+            },
+        ];
+        assert!(valid_snapshot(&mut parts, 10));
+        assert!(!valid_snapshot(&mut parts, 11));
+        parts[1].start = 4;
+        assert!(!valid_snapshot(&mut parts, 10));
+    }
+
+    #[test]
     fn parses_content_range_start_and_total() {
-        assert_eq!(parse_content_range_start("bytes 1024-2047/4096"), Some(1024));
+        assert_eq!(
+            parse_content_range_start("bytes 1024-2047/4096"),
+            Some(1024)
+        );
         assert_eq!(parse_content_range_start("bytes 0-0/999"), Some(0));
         assert_eq!(parse_content_range_start("bytes */4096"), None);
-        assert_eq!(parse_content_range_total("bytes 1024-2047/4096"), Some(4096));
+        assert_eq!(
+            parse_content_range_total("bytes 1024-2047/4096"),
+            Some(4096)
+        );
     }
 }

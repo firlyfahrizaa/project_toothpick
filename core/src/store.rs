@@ -3,7 +3,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::model::{DownloadItem, DownloadStatus, EngineError, HttpHeader, MediaCategory, SegmentSnapshot};
+use crate::model::{
+    DownloadItem, DownloadStatus, EngineError, HttpHeader, MediaCategory, SegmentSnapshot,
+};
 
 pub fn now_ms() -> i64 {
     SystemTime::now()
@@ -51,8 +53,22 @@ impl Store {
         .map_err(|e| EngineError::Database {
             detail: e.to_string(),
         })?;
-        // Safe migration for existing Phase 1 DBs
-        let _ = conn.execute("ALTER TABLE downloads ADD COLUMN headers_json TEXT", []);
+        for column in ["headers_json", "torrent_files_json"] {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('downloads') WHERE name = ?1)",
+                    [column],
+                    |row| row.get(0),
+                )
+                .map_err(db_error)?;
+            if !exists {
+                conn.execute(
+                    &format!("ALTER TABLE downloads ADD COLUMN {column} TEXT"),
+                    [],
+                )
+                .map_err(db_error)?;
+            }
+        }
 
         let store = Self {
             conn: Mutex::new(conn),
@@ -76,7 +92,12 @@ impl Store {
         Ok(())
     }
 
-    pub fn insert(&self, item: &DownloadItem, headers: &[HttpHeader]) -> Result<(), EngineError> {
+    pub fn insert(
+        &self,
+        item: &DownloadItem,
+        headers: &[HttpHeader],
+        files: &[u32],
+    ) -> Result<(), EngineError> {
         let conn = self.conn.lock().map_err(|e| EngineError::Database {
             detail: e.to_string(),
         })?;
@@ -85,12 +106,17 @@ impl Store {
         } else {
             serde_json::to_string(headers).ok()
         };
+        let selection = if files.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(files).map_err(db_error)?)
+        };
         conn.execute(
             "INSERT INTO downloads (
                 id, url, filename, mime_type, category, save_path, status,
                 downloaded_bytes, total_bytes, error_message, segments_json, headers_json,
-                created_at_ms, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, ?12, ?13)",
+                created_at_ms, updated_at_ms, torrent_files_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, ?12, ?13, ?14)",
             params![
                 item.id,
                 item.url,
@@ -105,12 +131,37 @@ impl Store {
                 headers_json,
                 item.created_at_ms,
                 item.updated_at_ms,
+                selection,
             ],
         )
         .map_err(|e| EngineError::Database {
             detail: e.to_string(),
         })?;
         Ok(())
+    }
+
+    pub fn torrent_selection(&self, id: &str) -> Result<Option<Vec<usize>>, EngineError> {
+        let conn = self.conn.lock().map_err(db_error)?;
+        let json: Option<String> = conn
+            .query_row(
+                "SELECT torrent_files_json FROM downloads WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .map_err(db_error)?;
+        json.map(|s| serde_json::from_str(&s).map_err(db_error))
+            .transpose()
+    }
+
+    pub fn queue_for_resume(&self, id: &str) -> Result<bool, EngineError> {
+        let conn = self.conn.lock().map_err(db_error)?;
+        conn.execute(
+            "UPDATE downloads SET status='queued', error_message=NULL, updated_at_ms=?2
+             WHERE id=?1 AND status IN ('paused', 'failed', 'cancelled')",
+            params![id, now_ms()],
+        )
+        .map(|rows| rows == 1)
+        .map_err(db_error)
     }
 
     pub fn load_headers(&self, id: &str) -> Result<Vec<HttpHeader>, EngineError> {
@@ -182,7 +233,8 @@ impl Store {
         conn.execute(
             "UPDATE downloads
              SET status = ?2, downloaded_bytes = ?3, total_bytes = COALESCE(?4, total_bytes),
-                 error_message = ?5, segments_json = COALESCE(?6, segments_json), updated_at_ms = ?7
+                 error_message = ?5, segments_json = CASE WHEN ?2 IN ('cancelled','completed')
+                    THEN NULL ELSE COALESCE(?6, segments_json) END, updated_at_ms = ?7
              WHERE id = ?1",
             params![
                 id,
@@ -293,5 +345,11 @@ impl Store {
             created_at_ms: row.get(10)?,
             updated_at_ms: row.get(11)?,
         })
+    }
+}
+
+fn db_error(error: impl std::fmt::Display) -> EngineError {
+    EngineError::Database {
+        detail: error.to_string(),
     }
 }

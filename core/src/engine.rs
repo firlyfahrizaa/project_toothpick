@@ -8,7 +8,9 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::downloader::{build_http_client, download_file, probe_url, sanitize_filename, DownloadCallbacks};
+use crate::downloader::{
+    build_http_client, download_file, probe_url, sanitize_filename, DownloadCallbacks,
+};
 use crate::extractors::{extract_media, extract_media_with_headers};
 use crate::model::{
     DownloadItem, DownloadStatus, EngineConfig, EngineError, ExtractedMedia, HttpHeader,
@@ -28,6 +30,15 @@ enum StopReason {
 struct ActiveTask {
     token: CancellationToken,
     stop_reason: Arc<Mutex<Option<StopReason>>>,
+    delete_on_exit: Option<PathBuf>,
+}
+
+impl Drop for ActiveTask {
+    fn drop(&mut self) {
+        if let Some(path) = self.delete_on_exit.take() {
+            let _ = remove_path(&path);
+        }
+    }
 }
 
 #[derive(uniffi::Object)]
@@ -71,12 +82,14 @@ impl ToothpickEngine {
 
     pub fn probe(&self, url: String) -> Result<ProbeResult, EngineError> {
         let client = self.client.clone();
-        self.rt.block_on(async move { probe_url(&client, &url, &[]).await })
+        self.rt
+            .block_on(async move { probe_url(&client, &url, &[]).await })
     }
 
     pub fn extract(&self, url: String) -> Result<ExtractedMedia, EngineError> {
         let client = self.client.clone();
-        self.rt.block_on(async move { extract_media(&client, &url).await })
+        self.rt
+            .block_on(async move { extract_media(&client, &url).await })
     }
 
     pub fn extract_with_headers(
@@ -113,7 +126,7 @@ impl ToothpickEngine {
 
         let id = Uuid::new_v4().to_string();
         let job_dir = PathBuf::from(&save_dir)
-            .join(format!("bt_{}", &id[..8]))
+            .join(format!("bt_{id}"))
             .to_string_lossy()
             .to_string();
         let initial_name = display_name
@@ -140,7 +153,7 @@ impl ToothpickEngine {
             updated_at_ms: ts,
         };
 
-        self.store.insert(&item, &[])?;
+        self.store.insert(&item, &[], &only_files)?;
         self.emit(ProgressEvent {
             id: item.id.clone(),
             status: DownloadStatus::Queued,
@@ -183,6 +196,11 @@ impl ToothpickEngine {
         }
 
         let id = Uuid::new_v4().to_string();
+        // An override or a pending probe must never share a path with another job.
+        let save_dir = PathBuf::from(save_dir)
+            .join(&id)
+            .to_string_lossy()
+            .into_owned();
         let initial_name = filename_override
             .filter(|s| !s.trim().is_empty())
             .map(sanitize_filename)
@@ -210,7 +228,7 @@ impl ToothpickEngine {
             updated_at_ms: ts,
         };
 
-        self.store.insert(&item, &headers)?;
+        self.store.insert(&item, &headers, &[])?;
         self.emit(ProgressEvent {
             id: item.id.clone(),
             status: DownloadStatus::Queued,
@@ -246,7 +264,10 @@ impl ToothpickEngine {
             .ok_or_else(|| EngineError::NotFound { id: id.clone() })?;
         if matches!(
             item.status,
-            DownloadStatus::Downloading | DownloadStatus::Probing | DownloadStatus::Completed
+            DownloadStatus::Queued
+                | DownloadStatus::Downloading
+                | DownloadStatus::Probing
+                | DownloadStatus::Completed
         ) {
             return Ok(());
         }
@@ -255,14 +276,25 @@ impl ToothpickEngine {
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default();
 
-        self.store.update_progress(
-            &id,
-            DownloadStatus::Queued,
-            item.downloaded_bytes,
-            item.total_bytes,
-            None,
-            None,
-        )?;
+        if self
+            .active
+            .lock()
+            .map_err(|e| EngineError::InvalidState {
+                detail: e.to_string(),
+            })?
+            .contains_key(&id)
+        {
+            return Ok(());
+        }
+        let torrent = is_torrent_source(&item.url);
+        let selection = if torrent {
+            self.store.torrent_selection(&id)?
+        } else {
+            None
+        };
+        if !self.store.queue_for_resume(&id)? {
+            return Ok(());
+        }
         self.emit(ProgressEvent {
             id: id.clone(),
             status: DownloadStatus::Queued,
@@ -272,10 +304,10 @@ impl ToothpickEngine {
             active_segments: 0,
             error_message: None,
         });
-        if is_torrent_source(&item.url) {
-            self.spawn_torrent_download(id, item.save_path, None);
+        if torrent {
+            self.spawn_torrent_download(id, item.save_path, selection);
         } else {
-            self.spawn_download(id, save_dir, true);
+            self.spawn_download(id, save_dir, filename_override_flag(&item.filename));
         }
         Ok(())
     }
@@ -294,9 +326,21 @@ impl ToothpickEngine {
             .store
             .get(&id)?
             .ok_or_else(|| EngineError::NotFound { id: id.clone() })?;
-        remove_path(&item.save_path);
-        self.store
-            .update_progress(&id, DownloadStatus::Cancelled, 0, item.total_bytes, None, None)?;
+        if matches!(
+            item.status,
+            DownloadStatus::Completed | DownloadStatus::Cancelled
+        ) {
+            return Ok(());
+        }
+        remove_path(&job_path(&item))?;
+        self.store.update_progress(
+            &id,
+            DownloadStatus::Cancelled,
+            0,
+            item.total_bytes,
+            None,
+            None,
+        )?;
         self.emit(ProgressEvent {
             id,
             status: DownloadStatus::Cancelled,
@@ -310,11 +354,21 @@ impl ToothpickEngine {
     }
 
     pub fn remove(&self, id: String, delete_file: bool) -> Result<(), EngineError> {
-        let _ = self.cancel(id.clone());
+        let mut active = self.active.lock().map_err(|e| EngineError::InvalidState {
+            detail: e.to_string(),
+        })?;
+        let Some(item) = self.store.get(&id)? else {
+            return Ok(());
+        };
+        if let Some(task) = active.get_mut(&id) {
+            // Stop writers before cleanup. Forgetting history is never a destructive cancel.
+            self.store.delete(&id)?;
+            task.delete_on_exit = delete_file.then(|| job_path(&item));
+            task.token.cancel();
+            return Ok(());
+        }
         if delete_file {
-            if let Ok(Some(item)) = self.store.get(&id) {
-                remove_path(&item.save_path);
-            }
+            remove_path(&job_path(&item))?;
         }
         self.store.delete(&id)
     }
@@ -341,12 +395,7 @@ impl ToothpickEngine {
         }
     }
 
-    fn spawn_torrent_download(
-        &self,
-        id: String,
-        job_dir: String,
-        only_files: Option<Vec<usize>>,
-    ) {
+    fn spawn_torrent_download(&self, id: String, job_dir: String, only_files: Option<Vec<usize>>) {
         let token = CancellationToken::new();
         let stop_reason = Arc::new(Mutex::new(None));
         if let Ok(mut guard) = self.active.lock() {
@@ -355,6 +404,7 @@ impl ToothpickEngine {
                 ActiveTask {
                     token: token.clone(),
                     stop_reason: Arc::clone(&stop_reason),
+                    delete_on_exit: None,
                 },
             );
         }
@@ -373,9 +423,12 @@ impl ToothpickEngine {
                 }
             };
 
-            let _permit = match semaphore.acquire().await {
-                Ok(p) => p,
-                Err(_) => return,
+            let _permit = tokio::select! {
+                permit = semaphore.acquire() => permit,
+                _ = token.cancelled() => {
+                    finish_stopped(&store, &active, &id, &stop_reason, &emit_event);
+                    return;
+                }
             };
 
             if token.is_cancelled() {
@@ -513,6 +566,7 @@ impl ToothpickEngine {
                 ActiveTask {
                     token: token.clone(),
                     stop_reason: Arc::clone(&stop_reason),
+                    delete_on_exit: None,
                 },
             );
         }
@@ -533,9 +587,12 @@ impl ToothpickEngine {
                 }
             };
 
-            let _permit = match semaphore.acquire().await {
-                Ok(p) => p,
-                Err(_) => return,
+            let _permit = tokio::select! {
+                permit = semaphore.acquire() => permit,
+                _ = token.cancelled() => {
+                    finish_stopped(&store, &active, &id, &stop_reason, &emit_event);
+                    return;
+                }
             };
 
             if token.is_cancelled() {
@@ -569,7 +626,14 @@ impl ToothpickEngine {
             });
 
             let extra_headers = store.load_headers(&id).unwrap_or_default();
-            let probe = match probe_url(&client, &item.url, &extra_headers).await {
+            let probe = tokio::select! {
+                _ = token.cancelled() => {
+                    finish_stopped(&store, &active, &id, &stop_reason, &emit_event);
+                    return;
+                }
+                result = probe_url(&client, &item.url, &extra_headers) => result,
+            };
+            let probe = match probe {
                 Ok(p) => p,
                 Err(e) => {
                     let msg = e.to_string();
@@ -746,6 +810,12 @@ fn finish_stopped<F: Fn(ProgressEvent)>(
         .and_then(|g| *g)
         .unwrap_or(StopReason::Pause);
     let item = store.get(id).ok().flatten();
+    if item.is_none() {
+        if let Ok(mut g) = active.lock() {
+            g.remove(id);
+        }
+        return;
+    }
     let downloaded = item.as_ref().map(|i| i.downloaded_bytes).unwrap_or(0);
     let total = item.as_ref().and_then(|i| i.total_bytes);
 
@@ -753,7 +823,7 @@ fn finish_stopped<F: Fn(ProgressEvent)>(
         StopReason::Pause => DownloadStatus::Paused,
         StopReason::Cancel => {
             if let Some(ref it) = item {
-                remove_path(&it.save_path);
+                let _ = remove_path(&job_path(it));
             }
             DownloadStatus::Cancelled
         }
@@ -764,6 +834,9 @@ fn finish_stopped<F: Fn(ProgressEvent)>(
         downloaded
     };
     let _ = store.update_progress(id, new_status, final_dl, total, None, None);
+    if let Ok(mut g) = active.lock() {
+        g.remove(id);
+    }
     emit_event(ProgressEvent {
         id: id.to_string(),
         status: new_status,
@@ -773,17 +846,34 @@ fn finish_stopped<F: Fn(ProgressEvent)>(
         active_segments: 0,
         error_message: None,
     });
-    if let Ok(mut g) = active.lock() {
-        g.remove(id);
-    }
 }
 
-fn remove_path(path: &str) {
-    let p = PathBuf::from(path);
-    if p.is_dir() {
-        let _ = std::fs::remove_dir_all(&p);
+fn job_path(item: &DownloadItem) -> PathBuf {
+    let path = PathBuf::from(&item.save_path);
+    // Completed torrents point to the primary file, not the owned job directory.
+    let dir = if is_torrent_source(&item.url) {
+        format!("bt_{}", item.id)
     } else {
-        let _ = std::fs::remove_file(&p);
+        item.id.clone()
+    };
+    path.ancestors()
+        .find(|p| p.file_name() == Some(dir.as_ref()))
+        .map(PathBuf::from)
+        .unwrap_or(path)
+}
+
+fn remove_path(p: &std::path::Path) -> Result<(), EngineError> {
+    let result = if p.is_dir() {
+        std::fs::remove_dir_all(p)
+    } else {
+        std::fs::remove_file(p)
+    };
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(EngineError::Io {
+            detail: e.to_string(),
+        }),
     }
 }
 
@@ -806,4 +896,74 @@ fn unique_filename(dir: &str, base: &str) -> String {
         }
     }
     format!("{}_{}", Uuid::new_v4(), base)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> (PathBuf, EngineConfig, DownloadItem) {
+        let id = Uuid::new_v4().to_string();
+        let root = std::env::temp_dir().join(format!("toothpick-{id}"));
+        let job = root.join(format!("bt_{id}"));
+        std::fs::create_dir_all(&job).unwrap();
+        let config = EngineConfig {
+            db_path: root.join("queue.db").to_string_lossy().into_owned(),
+            max_concurrent_downloads: 1,
+            segments_per_download: 1,
+        };
+        let item = DownloadItem {
+            id,
+            url: "magnet:?xt=urn:btih:test".into(),
+            filename: "file".into(),
+            mime_type: None,
+            category: MediaCategory::File,
+            save_path: job.join("file").to_string_lossy().into_owned(),
+            status: DownloadStatus::Completed,
+            downloaded_bytes: 4,
+            total_bytes: Some(4),
+            speed_bps: 0,
+            active_segments: 0,
+            error_message: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        (root, config, item)
+    }
+
+    #[test]
+    fn forget_and_delete_have_distinct_storage_semantics() {
+        for delete in [false, true] {
+            let (root, config, item) = fixture();
+            let engine = ToothpickEngine::new(config).unwrap();
+            let job = job_path(&item);
+            std::fs::write(&item.save_path, b"data").unwrap();
+            std::fs::write(job.join("second"), b"more").unwrap();
+            engine.store.insert(&item, &[], &[1, 3]).unwrap();
+            engine.cancel(item.id.clone()).unwrap();
+            assert!(job.exists());
+            engine.remove(item.id.clone(), delete).unwrap();
+            assert!(engine.get_download(item.id).unwrap().is_none());
+            assert_eq!(job.join("file").exists(), !delete);
+            assert_eq!(job.join("second").exists(), !delete);
+            drop(engine);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn torrent_selection_survives_reopen_and_resume_is_atomic() {
+        let (root, config, mut item) = fixture();
+        item.status = DownloadStatus::Downloading;
+        Store::open(&config.db_path)
+            .unwrap()
+            .insert(&item, &[], &[2, 7])
+            .unwrap();
+        let store = Store::open(&config.db_path).unwrap();
+        assert_eq!(store.torrent_selection(&item.id).unwrap(), Some(vec![2, 7]));
+        assert!(store.queue_for_resume(&item.id).unwrap());
+        assert!(!store.queue_for_resume(&item.id).unwrap());
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
