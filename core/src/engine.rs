@@ -765,7 +765,7 @@ impl ToothpickEngine {
                         &id,
                         DownloadStatus::Completed,
                         final_bytes,
-                        probe.total_bytes.or(Some(final_bytes)),
+                        Some(final_bytes),
                         None,
                         None,
                     );
@@ -773,7 +773,7 @@ impl ToothpickEngine {
                         id: id.clone(),
                         status: DownloadStatus::Completed,
                         downloaded_bytes: final_bytes,
-                        total_bytes: probe.total_bytes.or(Some(final_bytes)),
+                        total_bytes: Some(final_bytes),
                         speed_bps: 0,
                         active_segments: 0,
                         error_message: None,

@@ -106,7 +106,7 @@ pub async fn probe_url(
             .map_err(|e| EngineError::Network {
                 detail: e.to_string(),
             })?;
-        if !resp.status().is_success() && resp.status() != StatusCode::PARTIAL_CONTENT {
+        if !matches!(resp.status(), StatusCode::OK | StatusCode::PARTIAL_CONTENT) {
             return Err(EngineError::Network {
                 detail: format!("HTTP {}", resp.status()),
             });
@@ -882,7 +882,7 @@ async fn download_single_stream(
         r = req.send() => r.map_err(|e| EngineError::Network { detail: e.to_string() })?,
     };
 
-    if !resp.status().is_success() && resp.status() != StatusCode::PARTIAL_CONTENT {
+    if !matches!(resp.status(), StatusCode::OK | StatusCode::PARTIAL_CONTENT) {
         return Err(EngineError::Network {
             detail: format!("HTTP {}", resp.status()),
         });
@@ -890,6 +890,11 @@ async fn download_single_stream(
 
     let resp_status = resp.status();
     let resp_content_length = resp.content_length();
+    if resp_content_length == Some(0) && total_bytes.is_some_and(|size| size > 0) {
+        return Err(EngineError::Network {
+            detail: "Empty response from server".into(),
+        });
+    }
     let resp_content_range_total = resp
         .headers()
         .get(CONTENT_RANGE)
@@ -986,7 +991,8 @@ async fn download_single_stream(
                 ),
             });
         }
-    } else if downloaded == 0 && total_bytes.is_some_and(|expected| expected > 0) {
+    }
+    if downloaded == 0 && total_bytes.is_some_and(|expected| expected > 0) {
         return Err(EngineError::Network {
             detail: "Empty response from server".into(),
         });
@@ -1036,12 +1042,21 @@ mod tests {
 
     #[tokio::test]
     async fn single_stream_accepts_complete_get_when_size_differs_from_probe() {
+        check_single_stream(b"complete-video-payload-with-different-length", 999_999, true).await;
+    }
+
+    #[tokio::test]
+    async fn single_stream_rejects_empty_get_for_nonempty_probe() {
+        check_single_stream(b"", 100, false).await;
+        check_single_stream(b"", 0, true).await;
+    }
+
+    async fn check_single_stream(body: &'static [u8], probe: u64, success: bool) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let body = b"complete-video-payload-with-different-length";
 
         let server = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
@@ -1057,12 +1072,13 @@ mod tests {
         });
 
         let client = build_http_client().unwrap();
-        let tmp = std::env::temp_dir().join(format!("tp_probe_diff_{}.bin", std::process::id()));
+        let tmp = std::env::temp_dir()
+            .join(format!("tp_probe_diff_{}_{probe}.bin", std::process::id()));
         let got = download_single_stream(
             client,
             format!("http://{}/video.mp4", addr),
             tmp.to_string_lossy().to_string(),
-            Some(999_999),
+            Some(probe),
             false,
             Arc::new(HeaderMap::new()),
             CancellationToken::new(),
@@ -1070,12 +1086,15 @@ mod tests {
                 on_progress: Box::new(|_, _, _, _, _| {}),
             }),
         )
-        .await
-        .unwrap();
+        .await;
 
         server.await.unwrap();
-        assert_eq!(got, body.len() as u64);
-        assert_eq!(tokio::fs::read(&tmp).await.unwrap(), body);
+        if success {
+            assert_eq!(got.unwrap(), body.len() as u64);
+            assert_eq!(tokio::fs::read(&tmp).await.unwrap(), body);
+        } else {
+            assert!(matches!(got, Err(EngineError::Network { .. })));
+        }
         let _ = tokio::fs::remove_file(&tmp).await;
     }
 }

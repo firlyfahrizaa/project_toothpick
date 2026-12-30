@@ -65,6 +65,7 @@ data class YtdlpPreviewStream(
     val height: Int = 0,
     val fps: Int = 0,
     val headers: List<HttpHeader> = emptyList(),
+    val audioHeaders: List<HttpHeader> = emptyList(),
 )
 
 data class YtdlpMediaInfo(
@@ -97,6 +98,7 @@ data class YtdlpDownloadRequest(
     val cookiesFile: File? = null,
     val playerClientArg: String? = null,
     val customHeaders: List<HttpHeader> = emptyList(),
+    val stripAudio: Boolean = false,
 )
 
 class YtdlpEngine(private val appContext: Context) {
@@ -190,7 +192,7 @@ class YtdlpEngine(private val appContext: Context) {
         }
     }
 
-    suspend fun inspect(url: String, cookiesFile: File? = null): Result<YtdlpMediaInfo> =
+    suspend fun inspect(url: String, cookiesFile: File? = null, refreshPreview: Boolean = false): Result<YtdlpMediaInfo> =
         withContext(Dispatchers.IO) {
             ensureInitialized().onFailure { return@withContext Result.failure(it) }
             val trimmed = url.trim()
@@ -200,7 +202,7 @@ class YtdlpEngine(private val appContext: Context) {
                 (trimmed.contains("list=", ignoreCase = true) && !trimmed.contains("v=", ignoreCase = true) && !trimmed.contains("youtu.be/", ignoreCase = true))
 
             // Single fast no-login client first (android_vr) for minimal latency; fallback only if needed
-            val clientCandidates: List<String?> = if (isYouTube && validCookies == null) {
+            val clientCandidates: List<String?> = if (isYouTube && validCookies == null && !refreshPreview) {
                 listOf(
                     "youtube:player_client=android_vr",
                     "youtube:player_client=android,ios",
@@ -218,7 +220,7 @@ class YtdlpEngine(private val appContext: Context) {
                     val req = YoutubeDLRequest(trimmed).apply {
                         addOption("--dump-single-json")
                         addOption("--skip-download")
-                        addOption("--no-check-formats")
+                        if (!refreshPreview) addOption("--no-check-formats")
                         addOption("--ignore-no-formats-error")
                         addOption("--no-warnings")
                         addOption("--no-update")
@@ -376,11 +378,6 @@ class YtdlpEngine(private val appContext: Context) {
                                 addOption("--referer", hdr.value)
                             hdr.name.equals("User-Agent", ignoreCase = true) && hdr.value.isNotBlank() ->
                                 addOption("--user-agent", hdr.value)
-                            hdr.name.equals("Cookie", ignoreCase = true) &&
-                                hdr.value.isNotBlank() &&
-                                validCookies == null &&
-                                request.url.trim().startsWith("https://", ignoreCase = true) ->
-                                addOption("--add-header", "Cookie:${hdr.value}")
                         }
                     }
 
@@ -440,7 +437,20 @@ class YtdlpEngine(private val appContext: Context) {
                 ?.filter { it.isFile && it.absolutePath !in beforeFiles && !it.name.endsWith(".part") }
                 ?.sortedByDescending { it.lastModified() }
                 .orEmpty()
-            afterFiles
+            if (!request.stripAudio) return@runCatching afterFiles
+            // Even `b` (muxed fallback) must actually be silent. Never export a raw fallback.
+            afterFiles.filter { it.extension.lowercase() in setOf("mp4", "webm", "mkv", "mov", "m4v", "ts") }
+                .map { raw ->
+                    currentCoroutineContext().ensureActive()
+                    val temp = File.createTempFile("mute_", ".${raw.extension}", outputDir)
+                    try {
+                        muteVideo(request.id, raw, temp)
+                        java.nio.file.Files.move(temp.toPath(), raw.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                        raw
+                    } finally {
+                        temp.delete()
+                    }
+                }
         }
     }
 
@@ -625,12 +635,7 @@ class YtdlpEngine(private val appContext: Context) {
                 480 -> "480p$fpsSuffix SD (MP4)"
                 else -> "${h}p$fpsSuffix (MP4)"
             }
-            val minH = (h * 85) / 100
-            val selector = when {
-                fpsTier > 0 -> "bv*[height<=$h][fps>35]+ba/bv*[height<=$h]+ba/b[height<=$h]/bv*+ba/b"
-                h in highFpsHeights -> "bv*[height<=$h][height>=$minH][fps<=35]+ba/bv*[height<=$h]+ba/b[height<=$h]/bv*+ba/b"
-                else -> "bv*[height<=$h]+ba/b[height<=$h]/bv*+ba/b"
-            }
+            val selector = videoSelector(h, fpsTier, h in highFpsHeights)
             options.add(
                 YtdlpFormatOption(
                     id = if (fpsTier > 0) "yt_${h}p_${fpsTier}" else "yt_${h}p",
@@ -942,6 +947,30 @@ class YtdlpEngine(private val appContext: Context) {
         }
     }
 
+    private suspend fun muteVideo(jobId: String, rawFile: File, outFile: File) {
+        val nativeDir = appContext.applicationInfo.nativeLibraryDir
+        val ffmpegBin = File(nativeDir, "libffmpeg.so")
+        if (!ffmpegBin.exists()) throw IllegalStateException("Bundled FFmpeg binary not found")
+        val ffBase = File(appContext.noBackupFilesDir, "youtubedl-android/packages")
+        val ldPaths = listOf(
+            File(ffBase, "ffmpeg/usr/lib").absolutePath,
+            File(ffBase, "ffmpeg/lib").absolutePath,
+            File(ffBase, "python/usr/lib").absolutePath,
+            nativeDir,
+        ).joinToString(":")
+        val cmd = buildList {
+            addAll(listOf(ffmpegBin.absolutePath, "-y", "-i", rawFile.absolutePath))
+            addAll(listOf("-map", "0:v:0", "-map", "0:s?", "-c", "copy", "-an"))
+            if (outFile.extension.equals("mp4", true)) addAll(listOf("-movflags", "+faststart"))
+            add(outFile.absolutePath)
+        }
+        val (code, tail) = runFfmpeg(jobId, cmd, ldPaths)
+        if (code != 0 || !outFile.exists() || outFile.length() == 0L) {
+            outFile.delete()
+            throw IllegalStateException("FFmpeg mute failed (code $code): $tail")
+        }
+    }
+
     suspend fun downloadVideoMuted(
         jobId: String,
         filename: String,
@@ -957,30 +986,9 @@ class YtdlpEngine(private val appContext: Context) {
             val rawFile = File(workDir, "raw.mp4")
             val bytes = downloadTempAsset(url, headers, rawFile)
             onStatus(bytes, bytes)
-            val nativeDir = appContext.applicationInfo.nativeLibraryDir
-            val ffmpegBin = File(nativeDir, "libffmpeg.so")
-            if (!ffmpegBin.exists()) throw IllegalStateException("Bundled FFmpeg binary not found")
-            val ffBase = File(appContext.noBackupFilesDir, "youtubedl-android/packages")
-            val ldPaths = listOf(
-                File(ffBase, "ffmpeg/usr/lib").absolutePath,
-                File(ffBase, "ffmpeg/lib").absolutePath,
-                File(ffBase, "python/usr/lib").absolutePath,
-                nativeDir,
-            ).joinToString(":")
             val cleanBase = filename.removeSuffix(".mp4").replace(Regex("""[^\w\s.-]"""), "_").trim().take(80).ifBlank { "video" }
             val outFile = File(outputDir, "${cleanBase}_muted.mp4")
-            val cmd = listOf(
-                ffmpegBin.absolutePath, "-y",
-                "-i", rawFile.absolutePath,
-                "-c:v", "copy", "-an",
-                "-movflags", "+faststart",
-                outFile.absolutePath,
-            )
-            val (code, tail) = runFfmpeg(jobId, cmd, ldPaths)
-            if (code != 0 || !outFile.exists() || outFile.length() == 0L) {
-                outFile.delete()
-                throw IllegalStateException("FFmpeg mute failed (code $code): $tail")
-            }
+            muteVideo(jobId, rawFile, outFile)
             outFile
         }.also {
             workDir.deleteRecursively()

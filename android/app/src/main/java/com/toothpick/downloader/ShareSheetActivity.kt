@@ -654,6 +654,7 @@ private fun QuickShareBottomSheet(
     activePreview?.let { payload ->
         MediaPreviewDialog(
             payload = payload,
+            refreshVideo = remember(payload) { suspend { repository.refreshVideoPreview(url, activeAccountId) } },
             onDismiss = { activePreview = null },
         )
     }

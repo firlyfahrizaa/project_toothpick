@@ -254,4 +254,34 @@ class SnifferUrlHelperTest {
             ),
         )
     }
+
+    @Test
+    fun neverPairsAcrossPagesOrDifferentMediaIds() {
+        val video = SniffedResource("https://v.redd.it/item/video.mp4", "video", false,
+            pageUrl = "https://reddit.com/feed", trackKind = SniffedTrackKind.VIDEO_ONLY)
+        val audio = video.copy(url = "https://v.redd.it/item/audio.m4a", trackKind = SniffedTrackKind.AUDIO_ONLY)
+        val wrong = listOf(audio.copy(pageUrl = "https://reddit.com/other"),
+            audio.copy(url = "https://v.redd.it/other/audio.m4a"))
+        assertNull(SnifferUrlHelper.findBestPairedAudio(video, wrong))
+        assertTrue(SnifferUrlHelper.relatedAudioTracks(video, wrong).isEmpty())
+        assertEquals(audio, SnifferUrlHelper.findBestPairedAudio(video, wrong + audio))
+        assertNull(SnifferUrlHelper.findBestPairedAudio(video.copy(pageUrl = null), listOf(audio.copy(pageUrl = null))))
+    }
+
+    @Test
+    fun doesNotForwardCookiesOverHttp() {
+        val item = SniffedResource("http://cdn.test/a.mp4", "video", false, cookie = "sid=test")
+        assertTrue(item.toHeaders().none { it.name.equals("cookie", true) })
+        assertEquals("sid=test", item.copy(url = "https://cdn.test/a.mp4").toHeaders().single().value)
+    }
+
+    @Test
+    fun readsShortManifestChunksAndRejectsTruncation() {
+        val manifest = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO"
+        val chunks = object : java.io.StringReader(manifest) {
+            override fun read(buf: CharArray, off: Int, len: Int) = super.read(buf, off, minOf(len, 3))
+        }
+        assertEquals(manifest, SnifferMediaProbe.readManifest(chunks, manifest.length))
+        assertNull(SnifferMediaProbe.readManifest(manifest.reader(), manifest.length - 1))
+    }
 }

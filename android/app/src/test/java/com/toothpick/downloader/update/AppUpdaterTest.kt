@@ -3,6 +3,7 @@ package com.toothpick.downloader.update
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 class AppUpdaterTest {
 
@@ -62,7 +63,17 @@ class AppUpdaterTest {
 
         assertTrue(AppUpdater.hasMatchingCertDigest(certA, certA) == true)
         assertTrue(AppUpdater.hasMatchingCertDigest(certA, certB) == false)
+        assertTrue(AppUpdater.hasMatchingCertDigest(certA, certA + certB) == false)
+        assertTrue(AppUpdater.hasMatchingCertDigest(certA + certB, certA) == false)
         assertTrue(AppUpdater.hasMatchingCertDigest(emptySet(), certA) == null)
         assertTrue(AppUpdater.hasMatchingCertDigest(certA, emptySet()) == null)
+    }
+
+    @Test
+    fun identifiesUpdatesInRustJobSubdirectoriesOnly() {
+        val dir = File("downloads/updates")
+        assertTrue(AppUpdater.isStagedUpdate(dir, "job", File("downloads/updates/job/update.apk")))
+        assertFalse(AppUpdater.isStagedUpdate(dir, "job", File("downloads/job/update.apk")))
+        assertFalse(AppUpdater.isStagedUpdate(dir, "job", File("downloads/updates/other/update.apk")))
     }
 }

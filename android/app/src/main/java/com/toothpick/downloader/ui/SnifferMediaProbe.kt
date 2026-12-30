@@ -2,12 +2,13 @@ package com.toothpick.downloader.ui
 
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.net.HttpURLConnection
 import java.net.URL
-import java.util.concurrent.ConcurrentHashMap
+import java.io.Reader
 
 /**
  * Performs lightweight on-demand probing of sniffed media URLs when the user opens the
@@ -18,46 +19,22 @@ import java.util.concurrent.ConcurrentHashMap
  */
 object SnifferMediaProbe {
 
-    private val probeCache = ConcurrentHashMap<String, SniffedResource>()
-
-    fun clearCache() {
-        probeCache.clear()
-    }
-
     suspend fun probeResource(res: SniffedResource): SniffedResource = withContext(Dispatchers.IO) {
         if (res.probed || res.trackKind == SniffedTrackKind.FILE) return@withContext res
-        probeCache[res.url]?.let { cached ->
-            return@withContext res.copy(
-                trackKind = cached.trackKind,
-                isAudio = cached.isAudio,
-                height = cached.height ?: res.height,
-                bitrateKbps = cached.bitrateKbps ?: res.bitrateKbps,
-                manifestHeights = cached.manifestHeights.ifEmpty { res.manifestHeights },
-                manifestHasAudio = cached.manifestHasAudio ?: res.manifestHasAudio,
-                label = SnifferUrlHelper.formatResourceLabel(
-                    trackKind = cached.trackKind,
-                    codecLabel = res.codecLabel,
-                    height = cached.height ?: res.height,
-                    bitrateKbps = cached.bitrateKbps ?: res.bitrateKbps,
-                ),
-                probed = true,
-            )
+        try {
+            withTimeoutOrNull(4_500L) {
+                if (res.isStreamPlaylist) probeManifest(res) else probeDirectContainer(res)
+            } ?: res.copy(probed = true)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // A malformed manifest or unavailable extractor must not cancel the entire batch.
+            res.copy(probed = true)
         }
-
-        val updated = withTimeoutOrNull(4_500L) {
-            if (res.isStreamPlaylist) {
-                probeManifest(res)
-            } else {
-                probeDirectContainer(res)
-            }
-        } ?: res.copy(probed = true)
-
-        probeCache[res.url] = updated
-        updated
     }
 
     private fun probeManifest(res: SniffedResource): SniffedResource {
-        val text = runCatching { fetchText(res) }.getOrNull()
+        val text = fetchText(res)
         if (text.isNullOrBlank()) return res.copy(probed = true)
         val trimmed = text.trimStart()
         val info = when {
@@ -88,9 +65,7 @@ object SnifferMediaProbe {
             val headers = buildMap<String, String> {
                 res.userAgent?.takeIf { it.isNotBlank() }?.let { put("User-Agent", it) }
                 res.referer?.takeIf { it.isNotBlank() }?.let { put("Referer", it) }
-                if (res.url.startsWith("https://", ignoreCase = true)) {
-                    res.cookie?.takeIf { it.isNotBlank() }?.let { put("Cookie", it) }
-                }
+                // MediaExtractor follows redirects without exposing each target for cookie checks.
             }
             extractor.setDataSource(res.url, headers)
             var hasVideo = false
@@ -144,8 +119,6 @@ object SnifferMediaProbe {
                 ),
                 probed = true,
             )
-        } catch (_: Throwable) {
-            res.copy(probed = true)
         } finally {
             runCatching { extractor.release() }
         }
@@ -175,15 +148,22 @@ object SnifferMediaProbe {
                     continue
                 }
                 if (code !in 200..299) return null
-                return conn.inputStream.bufferedReader().use { reader ->
-                    val buf = CharArray(512 * 1024)
-                    val n = reader.read(buf)
-                    if (n > 0) String(buf, 0, n) else ""
-                }
+                return conn.inputStream.bufferedReader().use { readManifest(it) }
             } finally {
                 conn.disconnect()
             }
         }
         return null
+    }
+
+    internal fun readManifest(reader: Reader, limit: Int = 512 * 1024): String? {
+        val text = StringBuilder()
+        val buffer = CharArray(8192)
+        while (true) {
+            val count = reader.read(buffer)
+            if (count < 0) return text.toString()
+            if (count > limit - text.length) return null
+            text.append(buffer, 0, count)
+        }
     }
 }

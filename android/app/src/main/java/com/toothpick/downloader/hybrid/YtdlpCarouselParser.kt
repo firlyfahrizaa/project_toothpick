@@ -219,10 +219,13 @@ internal object YtdlpCarouselParser {
      */
     fun extractPreviewStreams(obj: JSONObject): Pair<List<YtdlpPreviewStream>, List<HttpHeader>> {
         val rootHeaders = streamHeadersOf(obj, fallback = emptyList())
+        val sharedHeaders = rootHeaders.filterNot { it.name.equals("Cookie", true) }
+        fun headersFor(url: String) = if (url == obj.optString("url")) rootHeaders else sharedHeaders
         val formats = obj.optJSONArray("formats")
 
         // 1. Find best audio-only stream for pairing with DASH video-only streams
         var bestAudioUrl: String? = null
+        var bestAudioHeaders = emptyList<HttpHeader>()
         var bestAudioScore = -1.0
         if (formats != null) {
             for (i in 0 until formats.length()) {
@@ -246,6 +249,7 @@ internal object YtdlpCarouselParser {
                 if (score > bestAudioScore) {
                     bestAudioScore = score
                     bestAudioUrl = fUrl
+                    bestAudioHeaders = streamHeadersOf(f, fallback = headersFor(fUrl))
                 }
             }
         }
@@ -271,14 +275,12 @@ internal object YtdlpCarouselParser {
 
             val protocol = f.optString("protocol", "").trim().lowercase()
             val lowerUrl = fUrl.lowercase()
-            if (".mpd" in lowerUrl || "dash" in protocol && ".mp4" !in lowerUrl && ".webm" !in lowerUrl) {
-                // Skip raw MPD manifests if direct stream URLs exist; HLS (.m3u8) is playable by ExoPlayer.
-                if (".m3u8" !in lowerUrl) return
-            }
+            // Fragment lists are not standalone streams. Actual MPD manifests are playable via Media3 DASH.
+            if ("dash" in protocol && listOf(".mpd", ".mp4", ".webm", ".m3u8").none { it in lowerUrl }) return
 
             val isMuxed = acodec != "none" && (acodec.isNotEmpty() || ext in VIDEO_EXTS)
             val audioPair = if (isMuxed) null else bestAudioUrl
-            val fmtHeaders = streamHeadersOf(f, fallback = rootHeaders)
+            val fmtHeaders = streamHeadersOf(f, fallback = headersFor(fUrl))
             val w = f.optInt("width", 0).coerceAtLeast(0)
             val h = f.optInt("height", 0).coerceAtLeast(0)
             val effectiveH = if (w > 0 && h > w) w else h
@@ -327,6 +329,7 @@ internal object YtdlpCarouselParser {
                             height = bucket,
                             fps = fpsTier,
                             headers = fmtHeaders,
+                            audioHeaders = if (audioPair == null) emptyList() else bestAudioHeaders,
                         ),
                         score = score,
                     )
@@ -347,6 +350,7 @@ internal object YtdlpCarouselParser {
                             height = 0,
                             fps = 0,
                             headers = fmtHeaders,
+                            audioHeaders = if (audioPair == null) emptyList() else bestAudioHeaders,
                         ),
                         score = score,
                     )
@@ -373,12 +377,7 @@ internal object YtdlpCarouselParser {
         } else {
             listOfNotNull(fallbackUnlabeled?.stream)
         }
-        val effectiveHeaders = if (rootHeaders.isNotEmpty()) {
-            rootHeaders
-        } else {
-            result.firstOrNull()?.headers.orEmpty()
-        }
-        return result to effectiveHeaders
+        return result to sharedHeaders
     }
 
     private fun streamHeadersOf(obj: JSONObject, fallback: List<HttpHeader>): List<HttpHeader> {

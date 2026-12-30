@@ -63,6 +63,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -75,7 +76,8 @@ import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import java.util.Collections
+import kotlinx.coroutines.flow.collect
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 @SuppressLint("SetJavaScriptEnabled")
@@ -102,12 +104,21 @@ fun MediaSnifferDialog(
     var probingTracks by remember { mutableStateOf(false) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     val sniffed = remember { mutableStateListOf<SniffedResource>() }
-    val seenUrls = remember { Collections.synchronizedSet(mutableSetOf<String>()) }
+    val seenUrls = remember { mutableSetOf<String>() }
+    val generation = remember { AtomicLong() }
     val currentPageUrlRef = remember { AtomicReference(address) }
     val currentPageTitleRef = remember { AtomicReference<String?>(null) }
 
+    fun clearMedia() {
+        generation.incrementAndGet()
+        sniffed.clear()
+        seenUrls.clear()
+        selectedResourceUrl = null
+    }
+
     DisposableEffect(Unit) {
         onDispose {
+            generation.incrementAndGet()
             runCatching {
                 webViewRef?.apply {
                     stopLoading()
@@ -120,27 +131,24 @@ fun MediaSnifferDialog(
     }
 
     // Probe unprobed detected media tracks on-demand when the bottom sheet is open
-    LaunchedEffect(showSheet, sniffed.size) {
+    LaunchedEffect(showSheet) {
         if (!showSheet) return@LaunchedEffect
-        val unprobed = sniffed
-            .take(12)
-            .filter { !it.probed && it.trackKind != SniffedTrackKind.FILE }
-        if (unprobed.isEmpty()) return@LaunchedEffect
-        probingTracks = true
-        try {
-            val probedList = coroutineScope {
-                unprobed.map { item ->
-                    async { SnifferMediaProbe.probeResource(item) }
-                }.awaitAll()
-            }
-            probedList.forEach { updated ->
-                val idx = sniffed.indexOfFirst { it.url == updated.url }
-                if (idx >= 0) {
-                    sniffed[idx] = updated
+        snapshotFlow {
+            sniffed.filter { !it.probed && it.trackKind != SniffedTrackKind.FILE }.take(4)
+        }.collect { batch ->
+            if (batch.isEmpty()) return@collect
+            probingTracks = true
+            try {
+                val results = coroutineScope {
+                    batch.map { item -> async { SnifferMediaProbe.probeResource(item) } }.awaitAll()
                 }
+                batch.zip(results).forEach { (original, updated) ->
+                    val index = sniffed.indexOfFirst { it === original }
+                    if (index >= 0) sniffed[index] = updated
+                }
+            } finally {
+                probingTracks = false
             }
-        } finally {
-            probingTracks = false
         }
     }
 
@@ -210,7 +218,6 @@ fun MediaSnifferDialog(
                                 } else {
                                     "https://$trimmed"
                                 }
-                                currentPageUrlRef.set(target)
                                 webViewRef?.loadUrl(target)
                             }
                         },
@@ -250,7 +257,6 @@ fun MediaSnifferDialog(
                                     return when (val action = SnifferUrlHelper.resolveNavigationOverride(target)) {
                                         SnifferNavAction.Allow -> false
                                         is SnifferNavAction.LoadFallback -> {
-                                            currentPageUrlRef.set(action.url)
                                             post {
                                                 address = action.url
                                                 view?.loadUrl(action.url)
@@ -268,13 +274,8 @@ fun MediaSnifferDialog(
                                     val reqUrl = request?.url?.toString() ?: return null
                                     val accept = request.requestHeaders["Accept"]
                                     val ref = request.requestHeaders["Referer"]
+                                    val session = generation.get()
                                     val pageUrl = currentPageUrlRef.get()
-                                    val cookie = runCatching {
-                                        val reqCookie = cookieManager.getCookie(reqUrl)?.takeIf { it.isNotBlank() }
-                                        val pageCookie = pageUrl?.let { cookieManager.getCookie(it) }?.takeIf { it.isNotBlank() }
-                                        reqCookie ?: pageCookie
-                                    }.getOrNull()
-
                                     val item = SnifferUrlHelper.inspectSniffedRequest(
                                         rawUrl = reqUrl,
                                         acceptHeader = accept,
@@ -282,15 +283,33 @@ fun MediaSnifferDialog(
                                         pageUrl = pageUrl,
                                         refererHeader = ref,
                                         userAgent = ua,
-                                        cookie = cookie,
+                                        cookie = null,
                                     )
-                                    if (item != null && seenUrls.add(item.url)) {
-                                        post { sniffed.add(0, item) }
+                                    if (item != null) {
+                                        val cookie = if (item.url.startsWith("https://", true)) {
+                                            runCatching { cookieManager.getCookie(item.url) }.getOrNull()
+                                        } else null
+                                        post {
+                                            if (generation.get() == session && seenUrls.add(item.url)) {
+                                                if (sniffed.size >= 128) seenUrls.remove(sniffed.removeAt(sniffed.lastIndex).url)
+                                                sniffed.add(0, item.copy(cookie = cookie))
+                                            }
+                                        }
                                     }
                                     return super.shouldInterceptRequest(view, request)
                                 }
 
+                                override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                                    if (!url.isNullOrBlank() && url != currentPageUrlRef.get()) {
+                                        currentPageUrlRef.set(url)
+                                        clearMedia()
+                                        address = url
+                                    }
+                                }
+
                                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                                    clearMedia()
+                                    currentPageTitleRef.set(null)
                                     if (!url.isNullOrBlank() && (url.startsWith("http://") || url.startsWith("https://"))) {
                                         currentPageUrlRef.set(url)
                                         address = url
@@ -341,11 +360,7 @@ fun MediaSnifferDialog(
                     SniffedMediaListSheet(
                         items = allItems,
                         probing = probingTracks,
-                        onClear = {
-                            sniffed.clear()
-                            seenUrls.clear()
-                            selectedResourceUrl = null
-                        },
+                        onClear = ::clearMedia,
                         onSelect = { res ->
                             if (res.trackKind == SniffedTrackKind.FILE) {
                                 onDownloadSniffed(

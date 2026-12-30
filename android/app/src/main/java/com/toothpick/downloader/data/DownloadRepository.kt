@@ -7,6 +7,8 @@ import com.toothpick.downloader.auth.StoredAccount
 import com.toothpick.downloader.hybrid.INTERNAL_HEADER_LIVE_CLIP
 import com.toothpick.downloader.hybrid.YtdlpChannel
 import com.toothpick.downloader.hybrid.YtdlpDownloadRequest
+import com.toothpick.downloader.hybrid.videoSelector
+import com.toothpick.downloader.hybrid.mutedFormatSelector
 import com.toothpick.downloader.hybrid.YtdlpEngine
 import com.toothpick.downloader.hybrid.YtdlpFormatOption
 import com.toothpick.downloader.hybrid.YtdlpMediaInfo
@@ -100,6 +102,7 @@ class DownloadRepository(private val appContext: Context) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val stagingDir = File(appContext.filesDir, "downloads").apply { mkdirs() }
+    private val updateDir = File(stagingDir, "updates").apply { mkdirs() }
     private val ytdlpDir = File(appContext.filesDir, "downloads/ytdlp").apply { mkdirs() }
     private val torrentDir = File(appContext.filesDir, "downloads/torrents").apply { mkdirs() }
     private val dbFile = File(appContext.filesDir, "toothpick_queue.db")
@@ -120,7 +123,6 @@ class DownloadRepository(private val appContext: Context) {
     val selectedAccountByPlatform: StateFlow<Map<String, String?>> = cookieJar.selectedAccountByPlatform
 
     private val hybridJobs = ConcurrentHashMap<String, Job>()
-    private val pendingUpdateIds = ConcurrentHashMap.newKeySet<String>()
     // Serialize each native export with removal, without blocking unrelated downloads or the UI.
     private val fileLocks = Array(32) { Mutex() }
     private fun fileLock(id: String) = fileLocks[id.hashCode() and 31]
@@ -382,31 +384,18 @@ class DownloadRepository(private val appContext: Context) {
         }
 
         if (event.status == DownloadStatus.COMPLETED) {
-            val isAppUpdate = pendingUpdateIds.remove(event.id)
             scope.launch {
                 fileLock(event.id).withLock {
                     val completed = runCatching { engine.getDownload(event.id) }.getOrNull() ?: return@withLock
                     if (completed.status != DownloadStatus.COMPLETED) return@withLock
-                    val uri = MediaStoreExporter.exportToPublicDownloads(
-                        appContext, event.id, File(completed.savePath), completed.filename,
-                        completed.mimeType, completed.category,
-                    )
-                    if (isAppUpdate) {
-                        val apkFile = File(completed.savePath)
-                        when (AppUpdater.installApkWithCheck(appContext, apkFile)) {
-                            ApkInstallOutcome.LAUNCHED ->
-                                _messages.tryEmit("Opening installer for ${completed.filename}")
-                            ApkInstallOutcome.SIGNATURE_MISMATCH -> {
-                                _updateSignatureMismatch.value = ApkSignatureMismatch(
-                                    apkFile = apkFile,
-                                    filename = completed.filename,
-                                )
-                                _messages.tryEmit("Update saved to Downloads/Toothpick — one-time reinstall needed.")
-                            }
-                            ApkInstallOutcome.FAILED ->
-                                _messages.tryEmit("Update downloaded. Open ${completed.filename} in Library to install.")
-                        }
+                    val file = File(completed.savePath)
+                    // The private directory also identifies resumed updates after a process restart.
+                    if (AppUpdater.isStagedUpdate(updateDir, event.id, file)) {
+                        installStagedUpdate(completed)
                     } else {
+                        val uri = MediaStoreExporter.exportToPublicDownloads(
+                            appContext, event.id, file, completed.filename, completed.mimeType, completed.category,
+                        )
                         _messages.tryEmit(
                             if (uri != null) "Saved ${completed.filename} to Downloads/Toothpick"
                             else "Saved in Library only. Could not export ${completed.filename} to Downloads.",
@@ -415,8 +404,38 @@ class DownloadRepository(private val appContext: Context) {
                 }
             }
         } else if (event.status == DownloadStatus.FAILED && event.errorMessage != null) {
-            pendingUpdateIds.remove(event.id)
             _messages.tryEmit("Download failed: ${event.errorMessage}")
+        }
+    }
+
+    fun isAppUpdate(item: DownloadItem): Boolean =
+        AppUpdater.isStagedUpdate(updateDir, item.id, File(item.savePath))
+
+    fun retryInstallUpdate(id: String) {
+        scope.launch {
+            fileLock(id).withLock {
+                val item = runCatching { engine.getDownload(id) }.getOrNull() ?: return@withLock
+                if (item.status == DownloadStatus.COMPLETED && isAppUpdate(item)) {
+                    installStagedUpdate(item)
+                }
+            }
+        }
+    }
+
+    private fun installStagedUpdate(completed: DownloadItem) {
+        val file = File(completed.savePath)
+        when (val outcome = AppUpdater.installApkWithCheck(appContext, file)) {
+            ApkInstallOutcome.LAUNCHED -> _messages.tryEmit("Opening installer for ${completed.filename}")
+            ApkInstallOutcome.FAILED -> _messages.tryEmit("Verified update, but could not open the installer.")
+            ApkInstallOutcome.SIGNATURE_MISMATCH, ApkInstallOutcome.REJECTED -> {
+                if (outcome == ApkInstallOutcome.SIGNATURE_MISMATCH) {
+                    _updateSignatureMismatch.value = ApkSignatureMismatch(completed.filename)
+                }
+                // A rejected update must not be openable later from Library.
+                runCatching { engine.remove(completed.id, true) }.onFailure { file.delete() }
+                refreshList()
+                _messages.tryEmit("Update blocked: could not verify a newer Toothpick APK.")
+            }
         }
     }
 
@@ -516,6 +535,15 @@ class DownloadRepository(private val appContext: Context) {
             Result.failure(lastError ?: IllegalStateException("No downloadable media found"))
         }
 
+    // Re-extract only the requested post with its original account. Never cycle accounts on playback errors.
+    internal suspend fun refreshVideoPreview(url: String, accountId: String?): YtdlpMediaInfo? =
+        withContext(Dispatchers.IO) {
+            if (!url.startsWith("https://", true) && !url.startsWith("http://", true)) return@withContext null
+            cookieJar.withTemporaryCookies(accountId) { file ->
+                ytdlpEngine.inspect(url, file, refreshPreview = true)
+            }.getOrNull()?.takeUnless { it.isPlaylist }
+        }
+
     private fun mapNativeYouTubeToYtdlpInfo(media: ExtractedMedia): YtdlpMediaInfo {
         val dur = media.items.firstOrNull()?.width?.toLong() ?: 0L
         val bestSize = media.items.firstOrNull()?.sizeBytes?.toLong()?.takeIf { it > 0L }
@@ -533,14 +561,9 @@ class DownloadRepository(private val appContext: Context) {
             .mapNotNull { it.height?.toInt() }
             .toSet()
         media.items.forEach { asset ->
-            val h = asset.height?.toInt() ?: return@forEach
+            val h = asset.height?.toInt()?.takeIf { it > 0 } ?: return@forEach
             val fpsTier = asset.id.substringAfter("p_", "").toIntOrNull() ?: 0
-            val minH = (h * 85) / 100
-            val selector = when {
-                fpsTier > 0 -> "bv*[height<=$h][fps>35]+ba/bv*[height<=$h]+ba/b[height<=$h]/bv*+ba/b"
-                h in highFpsHeights -> "bv*[height<=$h][height>=$minH][fps<=35]+ba/bv*[height<=$h]+ba/b[height<=$h]/bv*+ba/b"
-                else -> "bv*[height<=$h]+ba/b[height<=$h]/bv*+ba/b"
-            }
+            val selector = videoSelector(h, fpsTier, h in highFpsHeights)
             options.add(
                 YtdlpFormatOption(
                     id = asset.id,
@@ -600,6 +623,8 @@ class DownloadRepository(private val appContext: Context) {
                 audioUrl = assetPreviewAudioUrl(asset),
                 height = h,
                 fps = fpsTier,
+                headers = asset.headers.filter { it.name.equals("User-Agent", true) },
+                audioHeaders = asset.headers.filter { it.name.equals("User-Agent", true) },
             )
         }
         val defaultPreview = previewStreams.firstOrNull { it.height in 480..1080 }
@@ -687,7 +712,7 @@ class DownloadRepository(private val appContext: Context) {
                     )
                 }
                 SnifferDownloadMode.VIDEO_ONLY -> {
-                    val selector = if (h != null) "bv*[height<=$h]/bv*" else "bv*/bestvideo"
+                    val selector = videoSelector(h)
                     YtdlpFormatOption(
                         id = "sniff_vo_${h ?: "best"}",
                         label = selection.qualityLabel ?: res.label,
@@ -696,11 +721,7 @@ class DownloadRepository(private val appContext: Context) {
                     )
                 }
                 SnifferDownloadMode.VIDEO_WITH_AUDIO -> {
-                    val selector = if (h != null) {
-                        "bv*[height<=$h]+ba/b[height<=$h]/bv*+ba/b"
-                    } else {
-                        "bestvideo*+bestaudio/best"
-                    }
+                    val selector = videoSelector(h)
                     YtdlpFormatOption(
                         id = "sniff_va_${h ?: "best"}",
                         label = selection.qualityLabel ?: res.label,
@@ -746,13 +767,7 @@ class DownloadRepository(private val appContext: Context) {
                 }
             }
             SnifferDownloadMode.VIDEO_ONLY -> {
-                if (res.trackKind == SniffedTrackKind.VIDEO_ONLY) {
-                    val heightSuffix = selection.maxHeight?.let { "_${it}p" }.orEmpty()
-                    val targetName = "${baseTitle}${heightSuffix}_nosound.mp4"
-                    enqueue(res.url, targetName, res.toHeaders())
-                } else {
-                    enqueueMutedSniffedVideo(res, baseTitle)
-                }
+                enqueueMutedSniffedVideo(res, baseTitle)
             }
             SnifferDownloadMode.AUDIO_ONLY -> {
                 val audioSrc = selection.pairedAudio ?: res
@@ -987,11 +1002,10 @@ class DownloadRepository(private val appContext: Context) {
                 engine.enqueueWithHeaders(
                     url = apkUrl,
                     filenameOverride = filename,
-                    saveDir = stagingDir.absolutePath,
+                    saveDir = updateDir.absolutePath,
                     headers = emptyList(),
                 )
-            }.onSuccess { item ->
-                pendingUpdateIds.add(item.id)
+            }.onSuccess {
                 refreshList()
                 DownloadForegroundService.start(appContext)
                 _messages.tryEmit("Downloading update ${release.tagName}...")
@@ -1015,19 +1029,6 @@ class DownloadRepository(private val appContext: Context) {
                 .onSuccess { msg -> _messages.tryEmit(msg) }
                 .onFailure { err -> _messages.tryEmit("Update failed: ${err.message}") }
         }
-    }
-
-    private fun mutedFormatSelector(selector: String): String {
-        val parts = selector.split("/").mapNotNull { raw ->
-            val stripped = raw
-                .replace("+ba", "")
-                .replace("+bestaudio", "")
-                .trim()
-            if (stripped.isEmpty()) return@mapNotNull null
-            if (stripped == "b" || stripped.startsWith("b[")) return@mapNotNull null
-            stripped
-        }
-        return if (parts.isEmpty()) "bv*/bestvideo" else (parts + "bv*").distinct().joinToString("/")
     }
 
     fun enqueueYtdlp(
@@ -1075,17 +1076,14 @@ class DownloadRepository(private val appContext: Context) {
                     url = info.sourceUrl,
                     title = if (!option.isAudioOnly && !includeAudio) "${info.title} (Muted)" else info.title,
                     option = effectiveOption,
+                    stripAudio = !includeAudio && !option.isAudioOnly,
                     includeSubtitles = includeSubtitles,
                     allowPlaylist = allowPlaylist,
                     cookiesFile = file,
                     playerClientArg = info.playerClientArg,
                     customHeaders = info.previewHeaders.filter {
                         it.name.equals("Referer", ignoreCase = true) ||
-                            it.name.equals("User-Agent", ignoreCase = true) ||
-                            (info.platformLabel == "Web Stream" &&
-                                file == null &&
-                                info.sourceUrl.startsWith("https://", ignoreCase = true) &&
-                                it.name.equals("Cookie", ignoreCase = true))
+                            it.name.equals("User-Agent", ignoreCase = true)
                     },
                 )
                 ytdlpEngine.download(req, outputDir) { prog ->
@@ -1260,7 +1258,7 @@ class DownloadRepository(private val appContext: Context) {
             stripAudio -> YtdlpFormatOption(
                 id = "${asset.id}_muted",
                 label = "${asset.qualityLabel} (Muted)",
-                formatSelector = "bv*/bestvideo",
+                formatSelector = "bv/b",
                 category = MediaCategory.VIDEO,
             )
             else -> YtdlpFormatOption(
@@ -1304,6 +1302,7 @@ class DownloadRepository(private val appContext: Context) {
                     option = option,
                     allowPlaylist = true,
                     playlistItemIndex = slideIndex,
+                    stripAudio = stripAudio && !extractAudioOnly,
                     cookiesFile = file,
                 )
                 ytdlpEngine.download(req, outputDir) { prog ->

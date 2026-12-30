@@ -12,8 +12,8 @@ android {
         applicationId = "com.toothpick.downloader"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "0.5.0"
+        versionCode = 6
+        versionName = "0.5.1"
 
         val requestedAbis = (project.findProperty("toothpick.abis") as? String)
             ?.split(",")
@@ -104,6 +104,9 @@ dependencies {
     implementation(libs.youtubedl.ffmpeg)
     implementation(libs.androidx.media3.exoplayer)
     implementation(libs.androidx.media3.exoplayer.hls)
+    implementation(libs.androidx.media3.exoplayer.dash)
+    implementation(libs.androidx.media3.datasource.okhttp)
+    implementation(libs.okhttp)
     implementation(libs.androidx.media3.ui)
 
     debugImplementation(libs.androidx.ui.tooling)

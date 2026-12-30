@@ -71,4 +71,28 @@ class MediaPreviewHeadersTest {
         assertEquals("https://www.instagram.com/", igExtra["Referer"])
         assertTrue(igExtra.containsKey("Referer"))
     }
+
+    @Test
+    fun separatesAudioAndVideoCredentialsAndNeverInheritsPageCookies() {
+        val input = JSONObject("""{
+            "cookies":"page=secret",
+            "formats":[
+              {"url":"https://v.fbcdn.net/720.mp4","ext":"mp4","height":720,"vcodec":"avc1","acodec":"none","cookies":"video=ok"},
+              {"url":"https://v.fbcdn.net/480.mp4","ext":"mp4","height":480,"vcodec":"avc1","acodec":"aac"},
+              {"url":"https://a.fbcdn.net/track.m4a","ext":"m4a","vcodec":"none","acodec":"aac","cookies":"audio=ok"}
+            ]
+        }""")
+        val (streams, shared) = YtdlpCarouselParser.extractPreviewStreams(input)
+        assertTrue(shared.isEmpty())
+        assertEquals("video=ok", streams.first().headers.single().value)
+        assertEquals("audio=ok", streams.first().audioHeaders.single().value)
+        assertTrue(streams.last().headers.isEmpty())
+        assertTrue(streams.last().audioHeaders.isEmpty())
+    }
+
+    @Test
+    fun refreshesExpiredUrlsButNotRateLimitsOrServerErrors() {
+        listOf(401, 403, 404, 410).forEach { assertTrue(shouldRefreshPreview(it)) }
+        listOf(null, 400, 429, 500).forEach { assertFalse(shouldRefreshPreview(it)) }
+    }
 }

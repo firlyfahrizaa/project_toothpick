@@ -71,7 +71,8 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
+import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
@@ -84,13 +85,17 @@ import com.toothpick.downloader.hybrid.assetPreviewUrl
 import com.toothpick.downloader.hybrid.assetThumbnailUrl
 import com.toothpick.downloader.hybrid.isCarouselItems
 import com.toothpick.downloader.hybrid.isInternalAssetHeader
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.OkHttpClient
 import uniffi.toothpick_core.HttpHeader
 import uniffi.toothpick_core.MediaAsset
 import uniffi.toothpick_core.MediaCategory
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.TimeUnit
 
 enum class PreviewMediaType { PHOTO, VIDEO, AUDIO }
 
@@ -99,6 +104,7 @@ data class PreviewQualityOption(
     val videoUrl: String,
     val audioUrl: String? = null,
     val headers: List<HttpHeader> = emptyList(),
+    val audioHeaders: List<HttpHeader> = emptyList(),
 )
 
 data class PreviewSlide(
@@ -151,23 +157,24 @@ fun buildPreviewPayloadForAssets(
                 label = shortQualityLabel(v.qualityLabel),
                 videoUrl = vUrl,
                 audioUrl = aUrl,
+                headers = sanitizePreviewHeaders(v.headers),
+                audioHeaders = sanitizePreviewHeaders(audios.firstOrNull { it.url == aUrl }?.headers ?: v.headers),
             )
         }.distinctBy { it.videoUrl }
 
-        val targetVideoIdx = if (targetAssetId != null) {
-            videos.indexOfFirst { it.id == targetAssetId }.takeIf { it >= 0 }
-        } else {
-            null
+        val targetVideo = videos.firstOrNull { it.id == targetAssetId }
+        val targetVideoIdx = targetVideo?.let { asset ->
+            qualityOptions.indexOfFirst { it.videoUrl == (assetPreviewUrl(asset) ?: asset.url) }.takeIf { it >= 0 }
         }
         val initialQIdx = (targetVideoIdx ?: 0).coerceIn(0, (qualityOptions.size - 1).coerceAtLeast(0))
-        val firstVid = videos[initialQIdx.coerceIn(0, videos.lastIndex)]
+        val firstVid = targetVideo ?: videos.first()
         val videoSlide = PreviewSlide(
             title = title,
             type = PreviewMediaType.VIDEO,
             mediaUrl = qualityOptions[initialQIdx].videoUrl,
             audioUrl = qualityOptions[initialQIdx].audioUrl,
             thumbnailUrl = assetThumbnailUrl(firstVid) ?: fallbackThumb,
-            headers = sanitizePreviewHeaders(firstVid.headers),
+            headers = emptyList(), // Each variant owns its own request headers.
             qualities = qualityOptions,
             initialQualityIndex = initialQIdx,
         )
@@ -221,6 +228,7 @@ fun buildYtdlpPreviewPayload(info: YtdlpMediaInfo): PreviewPayload? {
                 videoUrl = q.videoUrl,
                 audioUrl = q.audioUrl,
                 headers = q.headers.filterNot { isInternalAssetHeader(it.name) },
+                audioHeaders = q.audioHeaders.filterNot { isInternalAssetHeader(it.name) },
             )
         }
         val defaultIdx = info.previewQualities
@@ -238,7 +246,7 @@ fun buildYtdlpPreviewPayload(info: YtdlpMediaInfo): PreviewPayload? {
                     mediaUrl = initial.videoUrl,
                     audioUrl = initial.audioUrl,
                     thumbnailUrl = info.thumbnailUrl,
-                    headers = streamHeaders,
+                    headers = sanitizePreviewHeaders(streamHeaders),
                     qualities = qualityOptions,
                     initialQualityIndex = defaultIdx,
                 ),
@@ -379,7 +387,8 @@ internal fun buildPlaybackHeaders(
     (slideHeaders + qualityHeaders).forEach { h ->
         if (isInternalAssetHeader(h.name)) return@forEach
         val lower = h.name.lowercase()
-        if (lower == "authorization") return@forEach
+        if (lower !in setOf("user-agent", "referer", "origin", "accept", "accept-language", "cookie")) return@forEach
+        if (h.value.any { it.code !in 32..126 }) return@forEach
         if (lower == "cookie" && !allowCookie) return@forEach
         if (h.value.isNotBlank()) {
             merged[lower] = h.name to h.value
@@ -583,11 +592,14 @@ fun MediaPreviewBanner(
 fun MediaPreviewDialog(
     payload: PreviewPayload,
     onDismiss: () -> Unit,
+    refreshVideo: (suspend () -> YtdlpMediaInfo?)? = null,
 ) {
     val maxIdx = (payload.slides.size - 1).coerceAtLeast(0)
     var index by remember(payload) { mutableIntStateOf(payload.initialIndex.coerceIn(0, maxIdx)) }
     val safeIndex = index.coerceIn(0, maxIdx)
-    val currentSlide = payload.slides.getOrNull(safeIndex)
+    var refreshedSlide by remember(payload, safeIndex) { mutableStateOf<PreviewSlide?>(null) }
+    var refreshAttempted by remember(payload) { mutableStateOf(false) }
+    val currentSlide = refreshedSlide ?: payload.slides.getOrNull(safeIndex)
     val hasFooter = payload.slides.size > 1
 
     // Track active quality per slide so switching quality seamlessly updates playback in-place
@@ -705,6 +717,7 @@ fun MediaPreviewDialog(
                                             null
                                         },
                                         onClick = {
+                                            failedQualityIndices = emptySet()
                                             selectedQualityIdx = qIdx
                                             qualityMenuExpanded = false
                                         },
@@ -742,12 +755,33 @@ fun MediaPreviewDialog(
                             when (currentSlide.type) {
                                 PreviewMediaType.VIDEO -> {
                                     val playVideoUrl = activeQuality?.videoUrl ?: currentSlide.mediaUrl
-                                    val playAudioUrl = activeQuality?.audioUrl ?: currentSlide.audioUrl
+                                    val playAudioUrl = if (activeQuality == null) currentSlide.audioUrl else activeQuality.audioUrl
                                     SmoothMediaPlayer(
                                         mediaUrl = playVideoUrl,
                                         audioUrl = playAudioUrl,
                                         headers = currentSlide.headers,
                                         qualityHeaders = activeQuality?.headers.orEmpty(),
+                                        audioHeaders = activeQuality?.audioHeaders.orEmpty(),
+                                        onRefresh = {
+                                            // A post-level refresh cannot reliably identify an individual carousel entry.
+                                            if (refreshAttempted || refreshVideo == null ||
+                                                payload.slides.count { it.type != PreviewMediaType.AUDIO } != 1
+                                            ) {
+                                                false
+                                            } else {
+                                                refreshAttempted = true
+                                                val fresh = refreshVideo()?.let(::buildYtdlpPreviewPayload)
+                                                    ?.slides?.singleOrNull()?.takeIf { it.type == PreviewMediaType.VIDEO }
+                                                if (fresh == null || fresh == currentSlide) {
+                                                    false
+                                                } else {
+                                                    refreshedSlide = fresh
+                                                    selectedQualityIdx = fresh.initialQualityIndex
+                                                    failedQualityIndices = emptySet()
+                                                    true
+                                                }
+                                            }
+                                        },
                                         isAudioOnly = false,
                                         artworkUrl = currentSlide.thumbnailUrl,
                                         onStreamErrorFallback = if (activeQualities.size > 1) {
@@ -847,6 +881,32 @@ fun MediaPreviewDialog(
     }
 }
 
+internal fun shouldRefreshPreview(status: Int?): Boolean =
+    status == 401 || status == 403 || status == 404 || status == 410
+
+private val previewClient by lazy {
+    OkHttpClient.Builder().followSslRedirects(false).readTimeout(15, TimeUnit.SECONDS).build()
+}
+
+@OptIn(UnstableApi::class)
+private fun previewSourceFactory(url: String, shared: List<HttpHeader>, specific: List<HttpHeader>): DefaultMediaSourceFactory {
+    val (agent, headers) = buildPlaybackHeaders(url, shared, specific)
+    val cookie = headers.entries.firstOrNull { it.key.equals("Cookie", true) }?.value
+    val target = url.toHttpUrlOrNull()
+    // Evaluate credentials per network hop, not as defaults for redirects, HLS segments or DASH audio.
+    val client = if (cookie != null && target?.isHttps == true) {
+        previewClient.newBuilder().addNetworkInterceptor { chain ->
+            val request = chain.request()
+            val builder = request.newBuilder().removeHeader("Cookie")
+            if (request.url == target) builder.header("Cookie", cookie)
+            chain.proceed(builder.build())
+        }.build()
+    } else previewClient
+    val http = OkHttpDataSource.Factory(client).setUserAgent(agent)
+    http.setDefaultRequestProperties(headers.filterKeys { !it.equals("Cookie", true) })
+    return DefaultMediaSourceFactory(http)
+}
+
 @OptIn(UnstableApi::class)
 @Composable
 private fun SmoothMediaPlayer(
@@ -857,6 +917,8 @@ private fun SmoothMediaPlayer(
     isAudioOnly: Boolean,
     artworkUrl: String?,
     onStreamErrorFallback: (() -> Boolean)?,
+    audioHeaders: List<HttpHeader> = emptyList(),
+    onRefresh: (suspend () -> Boolean)? = null,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -866,23 +928,12 @@ private fun SmoothMediaPlayer(
     var retryToken by remember { mutableIntStateOf(0) }
 
     val cleanThumbHeaders = remember(headers) { sanitizePreviewHeaders(headers) }
-    val playbackHeaders = remember(mediaUrl, headers, qualityHeaders) {
-        buildPlaybackHeaders(mediaUrl, headers, qualityHeaders)
+    var failure by remember(mediaUrl, audioUrl, retryToken) { mutableStateOf<PlaybackException?>(null) }
+    val mediaSourceFactory = remember(mediaUrl, headers, qualityHeaders) {
+        previewSourceFactory(mediaUrl, headers, qualityHeaders)
     }
-
-    val mediaSourceFactory = remember(playbackHeaders) {
-        val (ua, extraHeaders) = playbackHeaders
-        val httpFactory = DefaultHttpDataSource.Factory()
-            .setUserAgent(ua)
-            .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(10_000)
-            .setReadTimeoutMs(15_000)
-            .apply {
-                if (extraHeaders.isNotEmpty()) {
-                    setDefaultRequestProperties(extraHeaders)
-                }
-            }
-        DefaultMediaSourceFactory(httpFactory)
+    val audioFactory = remember(audioUrl, headers, audioHeaders) {
+        audioUrl?.takeIf { it.isNotBlank() }?.let { previewSourceFactory(it, sanitizePreviewHeaders(headers), audioHeaders) }
     }
 
     val exoPlayer = remember {
@@ -897,16 +948,16 @@ private fun SmoothMediaPlayer(
     val effectiveAudioUrl = if (dropPairedAudio) null else audioUrl
 
     // Seamlessly switch stream (and quality!) while preserving exact playback position & play/pause state
-    LaunchedEffect(exoPlayer, mediaSourceFactory, mediaUrl, effectiveAudioUrl, retryToken) {
+    LaunchedEffect(exoPlayer, mediaSourceFactory, audioFactory, mediaUrl, effectiveAudioUrl, retryToken) {
         errorText = null
         isBuffering = true
         val hadMedia = exoPlayer.mediaItemCount > 0
         val resumePos = if (hadMedia) exoPlayer.currentPosition.coerceAtLeast(0L) else 0L
         val shouldPlay = if (hadMedia) exoPlayer.playWhenReady else true
 
-        val source: MediaSource = if (!effectiveAudioUrl.isNullOrBlank()) {
+        val source: MediaSource = if (!effectiveAudioUrl.isNullOrBlank() && audioFactory != null) {
             val videoSource = mediaSourceFactory.createMediaSource(MediaItem.fromUri(mediaUrl))
-            val audioSource = mediaSourceFactory.createMediaSource(MediaItem.fromUri(effectiveAudioUrl))
+            val audioSource = audioFactory.createMediaSource(MediaItem.fromUri(effectiveAudioUrl))
             MergingMediaSource(videoSource, audioSource)
         } else {
             mediaSourceFactory.createMediaSource(MediaItem.fromUri(mediaUrl))
@@ -922,24 +973,49 @@ private fun SmoothMediaPlayer(
         }
     }
 
-    DisposableEffect(exoPlayer, mediaUrl, effectiveAudioUrl, onStreamErrorFallback) {
+    LaunchedEffect(failure, mediaUrl, audioUrl, retryToken) {
+        val error = failure ?: return@LaunchedEffect
+        val http = generateSequence<Throwable>(error) { it.cause }
+            .filterIsInstance<HttpDataSource.InvalidResponseCodeException>().firstOrNull()
+        val status = http?.responseCode
+        if (shouldRefreshPreview(status) && onRefresh != null) {
+            isBuffering = true
+            val refreshed = try {
+                onRefresh()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                false
+            }
+            if (refreshed) {
+                failure = null
+                retryToken++
+                return@LaunchedEffect
+            }
+        }
+        failure = null
+        if (status != 429 && !effectiveAudioUrl.isNullOrBlank() && (http == null || http.dataSpec.uri.toString() == effectiveAudioUrl)) {
+            dropPairedAudio = true
+        } else if (status == 429 || onStreamErrorFallback?.invoke() != true) {
+            isBuffering = false
+            errorText = when (status) {
+                401, 403 -> "Preview access denied (HTTP $status). Check sign-in or reopen the link."
+                404, 410 -> "Preview unavailable (HTTP $status). Check the original link again."
+                429 -> "Too many requests (HTTP 429). Try again later."
+                null -> "Playback failed (${error.errorCodeName})"
+                else -> "Preview failed (HTTP $status)"
+            }
+        }
+    }
+
+    DisposableEffect(exoPlayer, mediaUrl, effectiveAudioUrl, retryToken) {
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 isBuffering = playbackState == Player.STATE_BUFFERING
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                // 1. If DASH paired audio failed, retry the video stream on its own before giving up
-                if (!effectiveAudioUrl.isNullOrBlank() && !dropPairedAudio) {
-                    dropPairedAudio = true
-                    return
-                }
-                // 2. If multiple quality tiers exist, automatically try the next untried quality
-                if (onStreamErrorFallback?.invoke() == true) {
-                    return
-                }
-                isBuffering = false
-                errorText = "Playback failed (${error.errorCodeName})"
+                failure = error
             }
         }
         exoPlayer.addListener(listener)
@@ -1051,7 +1127,7 @@ private fun SmoothMediaPlayer(
                     Surface(
                         shape = RoundedCornerShape(10.dp),
                         color = Color.White.copy(alpha = 0.18f),
-                        onClick = { retryToken++ },
+                        onClick = { dropPairedAudio = false; retryToken++ },
                     ) {
                         Text(
                             text = "Retry",

@@ -27,11 +27,11 @@ data class ReleaseInfo(
 enum class ApkInstallOutcome {
     LAUNCHED,
     SIGNATURE_MISMATCH,
+    REJECTED,
     FAILED,
 }
 
 data class ApkSignatureMismatch(
-    val apkFile: File,
     val filename: String,
 )
 
@@ -145,12 +145,16 @@ object AppUpdater {
         }
     }
 
+    // Rust stages each download in <saveDir>/<jobId>/<filename>, including after resume.
+    internal fun isStagedUpdate(updateDir: File, id: String, apk: File): Boolean =
+        apk.parentFile == File(updateDir, id)
+
     internal fun hasMatchingCertDigest(
         installedDigests: Set<String>,
         archiveDigests: Set<String>,
     ): Boolean? {
         if (installedDigests.isEmpty() || archiveDigests.isEmpty()) return null
-        return installedDigests.any { it in archiveDigests }
+        return installedDigests == archiveDigests
     }
 
     @Suppress("DEPRECATION")
@@ -158,20 +162,13 @@ object AppUpdater {
         if (info == null) return emptySet()
         val sigs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             val signingInfo = info.signingInfo ?: return emptySet()
-            if (signingInfo.hasMultipleSigners()) {
-                signingInfo.apkContentsSigners
-            } else {
-                signingInfo.signingCertificateHistory ?: signingInfo.apkContentsSigners
-            }
+            signingInfo.apkContentsSigners
         } else {
             info.signatures
         } ?: return emptySet()
 
-        return sigs.mapNotNull { sig ->
-            runCatching {
-                val md = MessageDigest.getInstance("SHA-256")
-                md.digest(sig.toByteArray()).joinToString("") { "%02x".format(it) }
-            }.getOrNull()
+        return sigs.map { sig ->
+            MessageDigest.getInstance("SHA-256").digest(sig.toByteArray()).joinToString("") { "%02x".format(it) }
         }.toSet()
     }
 
@@ -186,7 +183,14 @@ object AppUpdater {
                 PackageManager.GET_SIGNATURES
             }
             val installedInfo = pm.getPackageInfo(context.packageName, flags)
-            val archiveInfo = pm.getPackageArchiveInfo(apkFile.absolutePath, flags)
+            val archiveInfo = pm.getPackageArchiveInfo(apkFile.absolutePath, flags) ?: return null
+            if (archiveInfo.packageName != context.packageName) return null
+            val newer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                archiveInfo.longVersionCode > installedInfo.longVersionCode
+            } else {
+                archiveInfo.versionCode > installedInfo.versionCode
+            }
+            if (!newer) return null
             hasMatchingCertDigest(
                 installedDigests = extractSignerSha256Digests(installedInfo),
                 archiveDigests = extractSignerSha256Digests(archiveInfo),
@@ -195,9 +199,10 @@ object AppUpdater {
     }
 
     fun installApkWithCheck(context: Context, apkFile: File): ApkInstallOutcome {
-        if (!apkFile.exists()) return ApkInstallOutcome.FAILED
-        if (verifyApkSignatureMatchesInstalled(context, apkFile) == false) {
-            return ApkInstallOutcome.SIGNATURE_MISMATCH
+        when (verifyApkSignatureMatchesInstalled(context, apkFile)) {
+            false -> return ApkInstallOutcome.SIGNATURE_MISMATCH
+            null -> return ApkInstallOutcome.REJECTED
+            true -> Unit
         }
         return if (installApk(context, apkFile)) {
             ApkInstallOutcome.LAUNCHED
@@ -206,7 +211,7 @@ object AppUpdater {
         }
     }
 
-    fun installApk(context: Context, apkFile: File): Boolean {
+    private fun installApk(context: Context, apkFile: File): Boolean {
         if (!apkFile.exists()) return false
         return runCatching {
             val uri = FileProvider.getUriForFile(

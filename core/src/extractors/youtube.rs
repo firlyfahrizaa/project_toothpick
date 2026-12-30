@@ -123,11 +123,23 @@ pub async fn extract(
     extract_video_by_id(client, trimmed, &video_id).await
 }
 
+// CDN playback must use the client that requested this signed stream URL.
+fn with_preview_agent(mut media: ExtractedMedia, user_agent: &str) -> ExtractedMedia {
+    for item in &mut media.items {
+        item.headers.push(HttpHeader {
+            name: "User-Agent".into(),
+            value: user_agent.into(),
+        });
+    }
+    media
+}
+
 async fn extract_video_by_id(
     client: &Client,
     source_url: &str,
     video_id: &str,
 ) -> Result<ExtractedMedia, EngineError> {
+    const VR_UA: &str = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
     let vr_res = query_innertube(
         client,
         video_id,
@@ -142,12 +154,13 @@ async fn extract_video_by_id(
             "hl": "en",
             "gl": "US"
         }),
-        "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+        VR_UA,
         "28",
         "1.60.19",
     )
     .await
-    .and_then(|txt| parse_innertube_player(source_url, video_id, &txt).ok());
+    .and_then(|txt| parse_innertube_player(source_url, video_id, &txt).ok())
+    .map(|media| with_preview_agent(media, VR_UA));
 
     if let Some(ref media) = vr_res {
         if media.items.len() >= 2 {
@@ -156,6 +169,7 @@ async fn extract_video_by_id(
     }
 
     // Fallback/supplement with IOS client to retrieve full adaptiveFormats (1080p/720p/480p/360p)
+    const IOS_UA: &str = "com.google.ios.youtube/20.03.02 (iPhone16,2; U; CPU iOS 18_2_1 like Mac OS X;)";
     let ios_res = query_innertube(
         client,
         video_id,
@@ -169,12 +183,13 @@ async fn extract_video_by_id(
             "hl": "en",
             "gl": "US"
         }),
-        "com.google.ios.youtube/20.03.02 (iPhone16,2; U; CPU iOS 18_2_1 like Mac OS X;)",
+        IOS_UA,
         "5",
         "20.03.02",
     )
     .await
-    .and_then(|txt| parse_innertube_player(source_url, video_id, &txt).ok());
+    .and_then(|txt| parse_innertube_player(source_url, video_id, &txt).ok())
+    .map(|media| with_preview_agent(media, IOS_UA));
 
     match (vr_res, ios_res) {
         (Some(vr), Some(ios)) => {

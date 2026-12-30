@@ -51,7 +51,7 @@ data class SniffedResource(
     fun toHeaders(): List<HttpHeader> = buildList {
         if (!referer.isNullOrBlank()) add(HttpHeader("Referer", referer))
         if (!userAgent.isNullOrBlank()) add(HttpHeader("User-Agent", userAgent))
-        if (!cookie.isNullOrBlank()) add(HttpHeader("Cookie", cookie))
+        if (url.startsWith("https://", true) && !cookie.isNullOrBlank()) add(HttpHeader("Cookie", cookie))
     }
 }
 
@@ -441,26 +441,23 @@ object SnifferUrlHelper {
         video: SniffedResource,
         allSniffed: List<SniffedResource>,
     ): SniffedResource? {
-        val audioItems = allSniffed.filter { it.trackKind == SniffedTrackKind.AUDIO_ONLY }
-        if (audioItems.isEmpty()) return null
-        val samePage = if (!video.pageUrl.isNullOrBlank()) {
-            audioItems.filter { it.pageUrl == video.pageUrl }
-        } else {
-            emptyList()
-        }
-        val videoHost = hostOf(video.url)
-        val sameHost = if (videoHost.isNotBlank()) {
-            audioItems.filter { hostOf(it.url) == videoHost }
-        } else {
-            emptyList()
-        }
-        val pool = when {
-            samePage.isNotEmpty() -> samePage
-            sameHost.isNotEmpty() -> sameHost
-            else -> audioItems
-        }
-        return pool.maxByOrNull { it.bitrateKbps ?: 0 }
+        if (video.trackKind != SniffedTrackKind.VIDEO_ONLY) return null
+        val tracks = relatedAudioTracks(video, allSniffed)
+        return if (mediaKey(video.url) != null) tracks.firstOrNull() else tracks.singleOrNull()
     }
+
+    private fun mediaKey(url: String): String? {
+        val host = hostOf(url)
+        return when {
+            host == "googlevideo.com" || host.endsWith(".googlevideo.com") ->
+                extractQueryParam(url, "id")?.takeIf { it.isNotBlank() }?.let { "yt:$it" }
+            host == "v.redd.it" -> URI(url).path.trimStart('/').substringBefore('/').takeIf { it.isNotBlank() }?.let { "reddit:$it" }
+            else -> null
+        }
+    }
+
+    private fun sameMedia(a: SniffedResource, b: SniffedResource): Boolean =
+        !a.pageUrl.isNullOrBlank() && a.pageUrl == b.pageUrl && mediaKey(a.url) == mediaKey(b.url)
 
     fun relatedVideoVariants(
         selected: SniffedResource,
@@ -476,7 +473,7 @@ object SnifferUrlHelper {
             it.trackKind == SniffedTrackKind.VIDEO_WITH_AUDIO || it.trackKind == SniffedTrackKind.VIDEO_ONLY
         }
         val samePage = if (!selected.pageUrl.isNullOrBlank()) {
-            videos.filter { it.pageUrl == selected.pageUrl }
+            videos.filter { sameMedia(it, selected) }
         } else {
             emptyList()
         }
@@ -494,19 +491,10 @@ object SnifferUrlHelper {
         selected: SniffedResource,
         allSniffed: List<SniffedResource>,
     ): List<SniffedResource> {
-        val audioItems = allSniffed.filter { it.trackKind == SniffedTrackKind.AUDIO_ONLY }
-        if (audioItems.isEmpty()) return emptyList()
-        val samePage = if (!selected.pageUrl.isNullOrBlank()) {
-            audioItems.filter { it.pageUrl == selected.pageUrl }
-        } else {
-            emptyList()
-        }
-        val pool = when {
-            selected.trackKind == SniffedTrackKind.AUDIO_ONLY && samePage.isEmpty() -> listOf(selected)
-            samePage.isNotEmpty() -> samePage
-            else -> audioItems
-        }
-        return pool.distinctBy { it.url }.sortedByDescending { it.bitrateKbps ?: 0 }
+        if (selected.trackKind == SniffedTrackKind.AUDIO_ONLY) return listOf(selected)
+        if (selected.trackKind != SniffedTrackKind.VIDEO_ONLY) return emptyList()
+        return allSniffed.filter { it.trackKind == SniffedTrackKind.AUDIO_ONLY && sameMedia(selected, it) }
+            .distinctBy { it.url }.sortedByDescending { it.bitrateKbps ?: 0 }
     }
 
     fun availableModesFor(
@@ -562,7 +550,6 @@ object SnifferUrlHelper {
         allSniffed: List<SniffedResource>,
         mode: SnifferDownloadMode,
     ): List<SniffedQualityChoice> {
-        val bestAudio = findBestPairedAudio(selected, allSniffed)
         val audioTracks = relatedAudioTracks(selected, allSniffed)
 
         if (selected.trackKind == SniffedTrackKind.STREAM_PLAYLIST) {
@@ -650,7 +637,7 @@ object SnifferUrlHelper {
         return when (mode) {
             SnifferDownloadMode.VIDEO_WITH_AUDIO -> variants.mapIndexed { idx, v ->
                 val isMuxed = v.trackKind == SniffedTrackKind.VIDEO_WITH_AUDIO
-                val paired = if (isMuxed) null else findBestPairedAudio(v, allSniffed) ?: bestAudio
+                val paired = if (isMuxed) null else findBestPairedAudio(v, allSniffed)
                 val canHaveSound = isMuxed || paired != null
                 val resTitle = formatHeightLabel(v.height)
                 val detail = when {

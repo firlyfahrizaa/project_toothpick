@@ -189,10 +189,6 @@ fun ToothpickAppUi(
     updateSignatureMismatch?.let { mismatch ->
         UpdateSignatureMismatchDialog(
             filename = mismatch.filename,
-            onTryInstallAnyway = {
-                repository.dismissUpdateSignatureMismatch()
-                AppUpdater.installApk(context, mismatch.apkFile)
-            },
             onDismiss = {
                 repository.dismissUpdateSignatureMismatch()
             },
@@ -296,6 +292,7 @@ fun ToothpickAppUi(
                         repository = repository,
                     )
                     TopTab.LIBRARY -> LibraryScreen(
+                        repository = repository,
                         items = downloads.filter { it.status == DownloadStatus.COMPLETED },
                         onDeleteItems = { ids, deleteFromStorage ->
                             if (ids.isEmpty()) return@LibraryScreen
@@ -1281,6 +1278,7 @@ private fun GrabScreen(
     activePreview?.let { payload ->
         MediaPreviewDialog(
             payload = payload,
+            refreshVideo = remember(payload) { suspend { repository.refreshVideoPreview(urlInput, activeAccountId) } },
             onDismiss = { activePreview = null },
         )
     }
@@ -1459,6 +1457,7 @@ private fun DownloadRowCard(
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun LibraryScreen(
+    repository: DownloadRepository,
     items: List<DownloadItem>,
     onDeleteItems: (Set<String>, Boolean) -> Unit,
 ) {
@@ -1571,6 +1570,7 @@ private fun LibraryScreen(
             ) {
                 items(filtered, key = { it.id }) { item ->
                     val isSelected = item.id in selectedIds
+                    val isUpdate = repository.isAppUpdate(item)
                     Surface(
                         shape = RoundedCornerShape(16.dp),
                         color = if (isSelected) {
@@ -1584,6 +1584,8 @@ private fun LibraryScreen(
                                 onClick = {
                                     if (selectionMode) {
                                         selectedIds = if (isSelected) selectedIds - item.id else selectedIds + item.id
+                                    } else if (isUpdate) {
+                                        repository.retryInstallUpdate(item.id)
                                     } else {
                                         MediaStoreExporter.openFile(context, item.savePath, item.mimeType)
                                     }
@@ -1629,7 +1631,7 @@ private fun LibraryScreen(
                             } else {
                                 {
                                     Row {
-                                        IconButton(onClick = {
+                                        if (!isUpdate) IconButton(onClick = {
                                             MediaStoreExporter.shareFile(context, item.savePath, item.mimeType)
                                         }) {
                                             Icon(Icons.Rounded.Share, contentDescription = "Share")
