@@ -192,7 +192,8 @@ fun MediaSnifferDialog(
                             settings.allowContentAccess = false
                             settings.mediaPlaybackRequiresUserGesture = false
                             settings.setSupportMultipleWindows(false)
-                            val ua = settings.userAgentString
+                            val ua = WebViewLoginHelper.sanitizeWebViewUserAgent(settings.userAgentString)
+                            settings.userAgentString = ua
                             val cookieManager = CookieManager.getInstance()
                             cookieManager.setAcceptCookie(true)
                             cookieManager.setAcceptThirdPartyCookies(this, true)

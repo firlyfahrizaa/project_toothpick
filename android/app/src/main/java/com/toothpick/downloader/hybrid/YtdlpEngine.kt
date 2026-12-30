@@ -64,6 +64,7 @@ data class YtdlpPreviewStream(
     val audioUrl: String? = null,
     val height: Int = 0,
     val fps: Int = 0,
+    val headers: List<HttpHeader> = emptyList(),
 )
 
 data class YtdlpMediaInfo(

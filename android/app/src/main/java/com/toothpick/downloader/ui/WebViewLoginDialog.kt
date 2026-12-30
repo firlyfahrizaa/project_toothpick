@@ -2,6 +2,7 @@ package com.toothpick.downloader.ui
 
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
+import android.os.Message
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -11,6 +12,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.FrameLayout
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -18,6 +20,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -45,9 +48,6 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.toothpick.downloader.auth.LoginPlatform
 import org.json.JSONTokener
-
-private const val MOBILE_CHROME_UA =
-    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.6943.137 Mobile Safari/537.36"
 
 private fun usernameExtractJs(platformKey: String): String = when (platformKey) {
     "instagram" -> """
@@ -134,6 +134,32 @@ private fun parseJsStringResult(raw: String?): String? {
 }
 
 @SuppressLint("SetJavaScriptEnabled")
+private fun configureLoginWebSettings(webView: WebView, userAgent: String) {
+    webView.layoutParams = FrameLayout.LayoutParams(
+        ViewGroup.LayoutParams.MATCH_PARENT,
+        ViewGroup.LayoutParams.MATCH_PARENT,
+    )
+    webView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+    webView.settings.apply {
+        javaScriptEnabled = true
+        domStorageEnabled = true
+        @Suppress("DEPRECATION")
+        databaseEnabled = true
+        useWideViewPort = true
+        loadWithOverviewMode = true
+        javaScriptCanOpenWindowsAutomatically = true
+        setSupportMultipleWindows(true)
+        mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+        allowFileAccess = false
+        allowContentAccess = false
+        userAgentString = userAgent
+    }
+    val cm = CookieManager.getInstance()
+    cm.setAcceptCookie(true)
+    cm.setAcceptThirdPartyCookies(webView, true)
+}
+
+@SuppressLint("SetJavaScriptEnabled")
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun WebViewLoginDialog(
@@ -145,6 +171,22 @@ fun WebViewLoginDialog(
     var progress by remember { mutableIntStateOf(0) }
     var loadError by remember { mutableStateOf<String?>(null) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var popupWebViewRef by remember { mutableStateOf<WebView?>(null) }
+    var containerRef by remember { mutableStateOf<FrameLayout?>(null) }
+    var canGoBack by remember { mutableStateOf(false) }
+
+    fun closePopupWindow(popup: WebView? = popupWebViewRef) {
+        if (popup == null) return
+        runCatching {
+            containerRef?.removeView(popup)
+            popup.stopLoading()
+            popup.destroy()
+        }
+        if (popupWebViewRef === popup) {
+            popupWebViewRef = null
+        }
+        canGoBack = webViewRef?.canGoBack() == true
+    }
 
     fun extractUsernameAndSave(wv: WebView?) {
         if (wv == null) {
@@ -189,6 +231,24 @@ fun WebViewLoginDialog(
                         )
                     },
                     actions = {
+                        if (popupWebViewRef != null || canGoBack) {
+                            IconButton(
+                                onClick = {
+                                    val popup = popupWebViewRef
+                                    if (popup != null) {
+                                        if (popup.canGoBack()) {
+                                            popup.goBack()
+                                        } else {
+                                            closePopupWindow(popup)
+                                        }
+                                    } else {
+                                        webViewRef?.goBack()
+                                    }
+                                },
+                            ) {
+                                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
+                            }
+                        }
                         TextButton(onClick = { extractUsernameAndSave(webViewRef) }) {
                             Icon(Icons.Rounded.Check, contentDescription = null)
                             Text("Save")
@@ -231,7 +291,8 @@ fun WebViewLoginDialog(
                             TextButton(
                                 onClick = {
                                     loadError = null
-                                    webViewRef?.let { wv ->
+                                    val targetView = popupWebViewRef ?: webViewRef
+                                    targetView?.let { wv ->
                                         if (wv.url.isNullOrBlank()) {
                                             wv.loadUrl(platform.loginUrl)
                                         } else {
@@ -250,59 +311,156 @@ fun WebViewLoginDialog(
                         .weight(1f)
                         .fillMaxWidth(),
                     factory = { ctx ->
-                        WebView(ctx).apply {
+                        val sanitizedDefaultUa = WebViewLoginHelper.sanitizeWebViewUserAgent(
+                            runCatching { WebSettings.getDefaultUserAgent(ctx) }.getOrNull(),
+                        )
+                        val cm = CookieManager.getInstance()
+                        var cookiesCleared = false
+                        var autoSaved = false
+
+                        val container = FrameLayout(ctx).apply {
                             layoutParams = ViewGroup.LayoutParams(
                                 ViewGroup.LayoutParams.MATCH_PARENT,
                                 ViewGroup.LayoutParams.MATCH_PARENT,
                             )
-                            setLayerType(View.LAYER_TYPE_HARDWARE, null)
-                            settings.javaScriptEnabled = true
-                            settings.domStorageEnabled = true
-                            @Suppress("DEPRECATION")
-                            settings.databaseEnabled = true
-                            settings.useWideViewPort = true
-                            settings.loadWithOverviewMode = true
-                            settings.javaScriptCanOpenWindowsAutomatically = true
-                            settings.setSupportMultipleWindows(false)
-                            settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                            settings.allowFileAccess = false
-                            settings.allowContentAccess = false
-                            settings.userAgentString = MOBILE_CHROME_UA
+                        }
+                        containerRef = container
 
-                            val cm = CookieManager.getInstance()
-                            cm.setAcceptCookie(true)
-                            cm.setAcceptThirdPartyCookies(this, true)
+                        lateinit var mainWebView: WebView
 
-                            var cookiesCleared = false
-                            var autoSaved = false
-
-                            fun checkAndAutoSave(view: WebView?) {
-                                view?.post {
-                                    if (autoSaved || !cookiesCleared) return@post
-                                    if (hasAuthCookies()) {
-                                        autoSaved = true
-                                        cm.flush()
-                                        view.postDelayed({ extractUsernameAndSave(view) }, 350L)
-                                    }
+                        fun checkAndAutoSave(view: WebView?) {
+                            val anchor = view ?: mainWebView
+                            anchor.post {
+                                if (autoSaved || !cookiesCleared) return@post
+                                cm.flush()
+                                if (hasAuthCookies()) {
+                                    autoSaved = true
+                                    closePopupWindow()
+                                    mainWebView.postDelayed({ extractUsernameAndSave(mainWebView) }, 400L)
                                 }
                             }
+                        }
+
+                        fun schedulePostOAuthChecks() {
+                            checkAndAutoSave(mainWebView)
+                            mainWebView.postDelayed({ checkAndAutoSave(mainWebView) }, 750L)
+                            mainWebView.postDelayed({ checkAndAutoSave(mainWebView) }, 1800L)
+                        }
+
+                        fun handleNavigationOverride(wv: WebView?, request: WebResourceRequest?): Boolean {
+                            val target = request?.url?.toString()
+                            when (val action = SnifferUrlHelper.resolveNavigationOverride(target)) {
+                                SnifferNavAction.Block -> return true
+                                is SnifferNavAction.LoadFallback -> {
+                                    if (wv != null) {
+                                        val nextUa = WebViewLoginHelper.userAgentForUrl(action.url, sanitizedDefaultUa)
+                                        if (wv.settings.userAgentString != nextUa) {
+                                            wv.settings.userAgentString = nextUa
+                                        }
+                                        wv.loadUrl(action.url)
+                                    }
+                                    return true
+                                }
+                                SnifferNavAction.Allow -> {
+                                    if (wv != null && !target.isNullOrBlank()) {
+                                        val desiredUa = WebViewLoginHelper.userAgentForUrl(target, sanitizedDefaultUa)
+                                        if (wv.settings.userAgentString != desiredUa) {
+                                            wv.settings.userAgentString = desiredUa
+                                            wv.loadUrl(target)
+                                            return true
+                                        }
+                                    }
+                                    return false
+                                }
+                            }
+                        }
+
+                        fun createOAuthPopupWebView(): WebView {
+                            closePopupWindow()
+                            return WebView(ctx).apply {
+                                // Start OAuth popups with Google-safe UA so the very first accounts.google.com
+                                // request passes Google's browser security check cleanly.
+                                configureLoginWebSettings(this, WebViewLoginHelper.GOOGLE_AUTH_SAFE_UA)
+                                webViewClient = object : WebViewClient() {
+                                    override fun shouldOverrideUrlLoading(
+                                        view: WebView?,
+                                        request: WebResourceRequest?,
+                                    ): Boolean = handleNavigationOverride(view, request)
+
+                                    override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                                        super.onPageStarted(view, url, favicon)
+                                        loadError = null
+                                        canGoBack = true
+                                    }
+
+                                    override fun onPageFinished(view: WebView?, url: String?) {
+                                        super.onPageFinished(view, url)
+                                        cm.flush()
+                                        checkAndAutoSave(mainWebView)
+                                    }
+
+                                    override fun doUpdateVisitedHistory(
+                                        view: WebView?,
+                                        url: String?,
+                                        isReload: Boolean,
+                                    ) {
+                                        super.doUpdateVisitedHistory(view, url, isReload)
+                                        cm.flush()
+                                        checkAndAutoSave(mainWebView)
+                                    }
+
+                                    override fun onReceivedError(
+                                        view: WebView?,
+                                        request: WebResourceRequest?,
+                                        error: WebResourceError?,
+                                    ) {
+                                        super.onReceivedError(view, request, error)
+                                        if (request?.isForMainFrame == true) {
+                                            val desc = error?.description?.toString()?.takeIf { it.isNotBlank() }
+                                                ?: "Failed to load sign-in popup"
+                                            loadError = desc
+                                        }
+                                    }
+                                }
+                                webChromeClient = object : WebChromeClient() {
+                                    override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                                        progress = newProgress
+                                    }
+
+                                    override fun onCloseWindow(window: WebView?) {
+                                        closePopupWindow(window ?: this@apply)
+                                        schedulePostOAuthChecks()
+                                    }
+                                }
+                            }.also { popup ->
+                                popupWebViewRef = popup
+                                container.addView(popup)
+                                canGoBack = true
+                            }
+                        }
+
+                        mainWebView = WebView(ctx).apply {
+                            val initialUa = WebViewLoginHelper.userAgentForUrl(
+                                platform.loginUrl,
+                                sanitizedDefaultUa,
+                            )
+                            configureLoginWebSettings(this, initialUa)
 
                             webViewClient = object : WebViewClient() {
                                 override fun shouldOverrideUrlLoading(
                                     view: WebView?,
                                     request: WebResourceRequest?,
-                                ): Boolean {
-                                    val scheme = request?.url?.scheme?.lowercase()
-                                    return scheme != "http" && scheme != "https"
-                                }
+                                ): Boolean = handleNavigationOverride(view, request)
 
                                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                                     super.onPageStarted(view, url, favicon)
                                     loadError = null
+                                    canGoBack = popupWebViewRef != null || view?.canGoBack() == true
                                 }
 
                                 override fun onPageFinished(view: WebView?, url: String?) {
                                     super.onPageFinished(view, url)
+                                    canGoBack = popupWebViewRef != null || view?.canGoBack() == true
                                     checkAndAutoSave(view)
                                 }
 
@@ -312,6 +470,7 @@ fun WebViewLoginDialog(
                                     isReload: Boolean,
                                 ) {
                                     super.doUpdateVisitedHistory(view, url, isReload)
+                                    canGoBack = popupWebViewRef != null || view?.canGoBack() == true
                                     checkAndAutoSave(view)
                                 }
 
@@ -332,20 +491,51 @@ fun WebViewLoginDialog(
                                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
                                     progress = newProgress
                                 }
-                            }
-                            webViewRef = this
-                            cm.removeAllCookies {
-                                cm.flush()
-                                post {
-                                    cookiesCleared = true
-                                    loadUrl(platform.loginUrl)
+
+                                override fun onCreateWindow(
+                                    view: WebView?,
+                                    isDialog: Boolean,
+                                    isUserGesture: Boolean,
+                                    resultMsg: Message?,
+                                ): Boolean {
+                                    val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                                    val popup = createOAuthPopupWebView()
+                                    transport.webView = popup
+                                    resultMsg.sendToTarget()
+                                    return true
+                                }
+
+                                override fun onCloseWindow(window: WebView?) {
+                                    if (window != null && window !== mainWebView) {
+                                        closePopupWindow(window)
+                                        schedulePostOAuthChecks()
+                                    }
                                 }
                             }
                         }
+
+                        webViewRef = mainWebView
+                        container.addView(mainWebView)
+                        cm.removeAllCookies {
+                            cm.flush()
+                            mainWebView.post {
+                                cookiesCleared = true
+                                mainWebView.loadUrl(platform.loginUrl)
+                            }
+                        }
+                        container
                     },
-                    onRelease = { wv ->
-                        wv.stopLoading()
-                        wv.destroy()
+                    onRelease = { container ->
+                        closePopupWindow()
+                        runCatching {
+                            webViewRef?.apply {
+                                stopLoading()
+                                destroy()
+                            }
+                            container.removeAllViews()
+                        }
+                        webViewRef = null
+                        containerRef = null
                     },
                 )
             }

@@ -98,6 +98,7 @@ data class PreviewQualityOption(
     val label: String,
     val videoUrl: String,
     val audioUrl: String? = null,
+    val headers: List<HttpHeader> = emptyList(),
 )
 
 data class PreviewSlide(
@@ -212,13 +213,14 @@ fun buildPreviewPayloadForAssets(
 }
 
 fun buildYtdlpPreviewPayload(info: YtdlpMediaInfo): PreviewPayload? {
-    val cleanHeaders = sanitizePreviewHeaders(info.previewHeaders)
+    val streamHeaders = info.previewHeaders.filterNot { isInternalAssetHeader(it.name) }
     if (info.previewQualities.isNotEmpty()) {
         val qualityOptions = info.previewQualities.map { q ->
             PreviewQualityOption(
                 label = q.label,
                 videoUrl = q.videoUrl,
                 audioUrl = q.audioUrl,
+                headers = q.headers.filterNot { isInternalAssetHeader(it.name) },
             )
         }
         val defaultIdx = info.previewQualities
@@ -236,7 +238,7 @@ fun buildYtdlpPreviewPayload(info: YtdlpMediaInfo): PreviewPayload? {
                     mediaUrl = initial.videoUrl,
                     audioUrl = initial.audioUrl,
                     thumbnailUrl = info.thumbnailUrl,
-                    headers = cleanHeaders,
+                    headers = streamHeaders,
                     qualities = qualityOptions,
                     initialQualityIndex = defaultIdx,
                 ),
@@ -250,14 +252,14 @@ fun buildYtdlpPreviewPayload(info: YtdlpMediaInfo): PreviewPayload? {
             mediaUrl = info.previewVideoUrl,
             audioUrl = info.previewAudioUrl,
             thumbnailUrl = info.thumbnailUrl,
-            headers = cleanHeaders,
+            headers = streamHeaders,
         )
         !info.thumbnailUrl.isNullOrBlank() -> PreviewSlide(
             title = info.title,
             type = PreviewMediaType.PHOTO,
             mediaUrl = info.thumbnailUrl,
             thumbnailUrl = info.thumbnailUrl,
-            headers = cleanHeaders,
+            headers = sanitizePreviewHeaders(info.previewHeaders),
         )
         else -> null
     } ?: return null
@@ -314,6 +316,84 @@ fun sanitizePreviewHeaders(headers: List<HttpHeader>): List<HttpHeader> =
             it.name.equals("Cookie", ignoreCase = true) ||
             it.name.equals("Authorization", ignoreCase = true)
     }
+
+private val TRUSTED_MEDIA_COOKIE_DOMAINS = listOf(
+    "tiktok.com",
+    "tiktokcdn.com",
+    "tiktokcdn-us.com",
+    "tiktokcdn-eu.com",
+    "tiktokv.com",
+    "ibytedtos.com",
+    "byteoversea.com",
+    "cdninstagram.com",
+    "instagram.com",
+    "fbcdn.net",
+    "facebook.com",
+    "threads.net",
+    "threads.com",
+    "googlevideo.com",
+    "youtube.com",
+    "twimg.com",
+    "x.com",
+    "twitter.com",
+    "redd.it",
+    "reddit.com",
+    "redditmedia.com",
+)
+
+private fun isTrustedMediaCookieUrl(mediaUrl: String): Boolean {
+    if (!mediaUrl.startsWith("https://", ignoreCase = true)) return false
+    val host = runCatching { URL(mediaUrl).host.orEmpty().lowercase() }.getOrDefault("")
+    if (host.isEmpty()) return false
+    return TRUSTED_MEDIA_COOKIE_DOMAINS.any { domain ->
+        host == domain || host.endsWith(".$domain")
+    }
+}
+
+private fun defaultPlatformReferer(mediaUrl: String): String? {
+    val host = runCatching { URL(mediaUrl).host.orEmpty().lowercase() }.getOrDefault("")
+    return when {
+        "tiktok" in host || "byteoversea" in host || "ibytedtos" in host -> "https://www.tiktok.com/"
+        "cdninstagram" in host || "instagram.com" in host -> "https://www.instagram.com/"
+        "fbcdn.net" in host || "facebook.com" in host -> "https://www.facebook.com/"
+        "threads.net" in host || "threads.com" in host -> "https://www.threads.net/"
+        "twimg.com" in host || host == "x.com" || host.endsWith(".x.com") || "twitter.com" in host -> "https://x.com/"
+        "redd.it" in host || "reddit" in host -> "https://www.reddit.com/"
+        "googlevideo.com" in host || "youtube.com" in host -> "https://www.youtube.com/"
+        else -> null
+    }
+}
+
+/**
+ * Builds ExoPlayer HTTP headers for a stream URL:
+ * - Preserves per-stream CDN cookies (e.g. TikTok tt_chain_token) ONLY for HTTPS trusted media CDNs.
+ * - Attaches canonical platform Referer when omitted so hotlink-protected CDNs never return HTTP 403.
+ */
+internal fun buildPlaybackHeaders(
+    mediaUrl: String,
+    slideHeaders: List<HttpHeader>,
+    qualityHeaders: List<HttpHeader> = emptyList(),
+): Pair<String, Map<String, String>> {
+    val allowCookie = isTrustedMediaCookieUrl(mediaUrl)
+    val merged = linkedMapOf<String, Pair<String, String>>()
+    (slideHeaders + qualityHeaders).forEach { h ->
+        if (isInternalAssetHeader(h.name)) return@forEach
+        val lower = h.name.lowercase()
+        if (lower == "authorization") return@forEach
+        if (lower == "cookie" && !allowCookie) return@forEach
+        if (h.value.isNotBlank()) {
+            merged[lower] = h.name to h.value
+        }
+    }
+    val ua = merged.remove("user-agent")?.second ?: PREVIEW_USER_AGENT
+    if ("referer" !in merged) {
+        defaultPlatformReferer(mediaUrl)?.let { ref ->
+            merged["referer"] = "Referer" to ref
+        }
+    }
+    val extra = merged.values.associate { it.first to it.second }
+    return ua to extra
+}
 
 private const val PREVIEW_USER_AGENT =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
@@ -519,6 +599,7 @@ fun MediaPreviewDialog(
             ) ?: 0,
         )
     }
+    var failedQualityIndices by remember(payload, safeIndex) { mutableStateOf(emptySet<Int>()) }
     var qualityMenuExpanded by remember { mutableStateOf(false) }
 
     val activeQualities = currentSlide?.qualities.orEmpty()
@@ -666,8 +747,24 @@ fun MediaPreviewDialog(
                                         mediaUrl = playVideoUrl,
                                         audioUrl = playAudioUrl,
                                         headers = currentSlide.headers,
+                                        qualityHeaders = activeQuality?.headers.orEmpty(),
                                         isAudioOnly = false,
                                         artworkUrl = currentSlide.thumbnailUrl,
+                                        onStreamErrorFallback = if (activeQualities.size > 1) {
+                                            {
+                                                val updatedFailed = failedQualityIndices + safeQualityIdx
+                                                failedQualityIndices = updatedFailed
+                                                val nextIdx = activeQualities.indices.firstOrNull { it !in updatedFailed }
+                                                if (nextIdx != null) {
+                                                    selectedQualityIdx = nextIdx
+                                                    true
+                                                } else {
+                                                    false
+                                                }
+                                            }
+                                        } else {
+                                            null
+                                        },
                                         modifier = Modifier.fillMaxSize(),
                                     )
                                 }
@@ -676,8 +773,10 @@ fun MediaPreviewDialog(
                                         mediaUrl = currentSlide.mediaUrl,
                                         audioUrl = null,
                                         headers = currentSlide.headers,
+                                        qualityHeaders = emptyList(),
                                         isAudioOnly = true,
                                         artworkUrl = currentSlide.thumbnailUrl,
+                                        onStreamErrorFallback = null,
                                         modifier = Modifier.fillMaxSize(),
                                     )
                                 }
@@ -754,21 +853,25 @@ private fun SmoothMediaPlayer(
     mediaUrl: String,
     audioUrl: String?,
     headers: List<HttpHeader>,
+    qualityHeaders: List<HttpHeader>,
     isAudioOnly: Boolean,
     artworkUrl: String?,
+    onStreamErrorFallback: (() -> Boolean)?,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     var isBuffering by remember { mutableStateOf(true) }
     var errorText by remember { mutableStateOf<String?>(null) }
+    var dropPairedAudio by remember(mediaUrl, audioUrl) { mutableStateOf(false) }
+    var retryToken by remember { mutableIntStateOf(0) }
 
-    val cleanHeaders = remember(headers) { sanitizePreviewHeaders(headers) }
-    val mediaSourceFactory = remember(cleanHeaders) {
-        val ua = cleanHeaders.firstOrNull { it.name.equals("User-Agent", ignoreCase = true) }?.value
-            ?: PREVIEW_USER_AGENT
-        val extraHeaders = cleanHeaders
-            .filterNot { it.name.equals("User-Agent", ignoreCase = true) }
-            .associate { it.name to it.value }
+    val cleanThumbHeaders = remember(headers) { sanitizePreviewHeaders(headers) }
+    val playbackHeaders = remember(mediaUrl, headers, qualityHeaders) {
+        buildPlaybackHeaders(mediaUrl, headers, qualityHeaders)
+    }
+
+    val mediaSourceFactory = remember(playbackHeaders) {
+        val (ua, extraHeaders) = playbackHeaders
         val httpFactory = DefaultHttpDataSource.Factory()
             .setUserAgent(ua)
             .setAllowCrossProtocolRedirects(true)
@@ -782,9 +885,8 @@ private fun SmoothMediaPlayer(
         DefaultMediaSourceFactory(httpFactory)
     }
 
-    val exoPlayer = remember(mediaSourceFactory) {
+    val exoPlayer = remember {
         ExoPlayer.Builder(context)
-            .setMediaSourceFactory(mediaSourceFactory)
             .build()
             .apply {
                 repeatMode = Player.REPEAT_MODE_ONE
@@ -792,17 +894,19 @@ private fun SmoothMediaPlayer(
             }
     }
 
+    val effectiveAudioUrl = if (dropPairedAudio) null else audioUrl
+
     // Seamlessly switch stream (and quality!) while preserving exact playback position & play/pause state
-    LaunchedEffect(exoPlayer, mediaUrl, audioUrl) {
+    LaunchedEffect(exoPlayer, mediaSourceFactory, mediaUrl, effectiveAudioUrl, retryToken) {
         errorText = null
         isBuffering = true
         val hadMedia = exoPlayer.mediaItemCount > 0
         val resumePos = if (hadMedia) exoPlayer.currentPosition.coerceAtLeast(0L) else 0L
         val shouldPlay = if (hadMedia) exoPlayer.playWhenReady else true
 
-        val source: MediaSource = if (!audioUrl.isNullOrBlank()) {
+        val source: MediaSource = if (!effectiveAudioUrl.isNullOrBlank()) {
             val videoSource = mediaSourceFactory.createMediaSource(MediaItem.fromUri(mediaUrl))
-            val audioSource = mediaSourceFactory.createMediaSource(MediaItem.fromUri(audioUrl))
+            val audioSource = mediaSourceFactory.createMediaSource(MediaItem.fromUri(effectiveAudioUrl))
             MergingMediaSource(videoSource, audioSource)
         } else {
             mediaSourceFactory.createMediaSource(MediaItem.fromUri(mediaUrl))
@@ -813,12 +917,27 @@ private fun SmoothMediaPlayer(
     }
 
     DisposableEffect(exoPlayer) {
+        onDispose {
+            exoPlayer.release()
+        }
+    }
+
+    DisposableEffect(exoPlayer, mediaUrl, effectiveAudioUrl, onStreamErrorFallback) {
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 isBuffering = playbackState == Player.STATE_BUFFERING
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                // 1. If DASH paired audio failed, retry the video stream on its own before giving up
+                if (!effectiveAudioUrl.isNullOrBlank() && !dropPairedAudio) {
+                    dropPairedAudio = true
+                    return
+                }
+                // 2. If multiple quality tiers exist, automatically try the next untried quality
+                if (onStreamErrorFallback?.invoke() == true) {
+                    return
+                }
                 isBuffering = false
                 errorText = "Playback failed (${error.errorCodeName})"
             }
@@ -826,13 +945,12 @@ private fun SmoothMediaPlayer(
         exoPlayer.addListener(listener)
         onDispose {
             exoPlayer.removeListener(listener)
-            exoPlayer.release()
         }
     }
 
     Box(modifier = modifier, contentAlignment = Alignment.Center) {
         if (isAudioOnly) {
-            val (artBitmap, _) = rememberRemoteBitmap(artworkUrl, cleanHeaders)
+            val (artBitmap, _) = rememberRemoteBitmap(artworkUrl, cleanThumbHeaders)
             Column(
                 modifier = Modifier.fillMaxSize().padding(24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -912,7 +1030,39 @@ private fun SmoothMediaPlayer(
             CircularProgressIndicator(color = Color.White)
         }
         errorText?.let { msg ->
-            Text(text = msg, color = Color.White.copy(alpha = 0.85f))
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = Color.Black.copy(alpha = 0.78f),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = msg,
+                        color = Color.White.copy(alpha = 0.92f),
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = Color.White.copy(alpha = 0.18f),
+                        onClick = { retryToken++ },
+                    ) {
+                        Text(
+                            text = "Retry",
+                            color = Color.White,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        )
+                    }
+                }
+            }
         }
     }
 }

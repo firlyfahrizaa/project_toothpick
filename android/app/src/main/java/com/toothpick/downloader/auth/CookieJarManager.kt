@@ -82,7 +82,7 @@ object SupportedLoginPlatforms {
             shortPrefix = "TikTok",
             loginUrl = "https://www.tiktok.com/login",
             matchDomains = listOf("tiktok.com"),
-            authCookieGroups = listOf(setOf("sessionid"), setOf("sid_tt")),
+            authCookieGroups = listOf(setOf("sessionid"), setOf("sid_tt"), setOf("sessionid_ss")),
         ),
         LoginPlatform(
             key = "reddit",

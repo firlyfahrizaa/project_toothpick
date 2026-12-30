@@ -218,7 +218,7 @@ internal object YtdlpCarouselParser {
      * Instagram Reels, Facebook Reels, YouTube, TikTok, X/Twitter, Threads, Reddit, and any other site.
      */
     fun extractPreviewStreams(obj: JSONObject): Pair<List<YtdlpPreviewStream>, List<HttpHeader>> {
-        val headers = publicHeadersOf(obj)
+        val rootHeaders = streamHeadersOf(obj, fallback = emptyList())
         val formats = obj.optJSONArray("formats")
 
         // 1. Find best audio-only stream for pairing with DASH video-only streams
@@ -278,6 +278,7 @@ internal object YtdlpCarouselParser {
 
             val isMuxed = acodec != "none" && (acodec.isNotEmpty() || ext in VIDEO_EXTS)
             val audioPair = if (isMuxed) null else bestAudioUrl
+            val fmtHeaders = streamHeadersOf(f, fallback = rootHeaders)
             val w = f.optInt("width", 0).coerceAtLeast(0)
             val h = f.optInt("height", 0).coerceAtLeast(0)
             val effectiveH = if (w > 0 && h > w) w else h
@@ -325,6 +326,7 @@ internal object YtdlpCarouselParser {
                             audioUrl = audioPair,
                             height = bucket,
                             fps = fpsTier,
+                            headers = fmtHeaders,
                         ),
                         score = score,
                     )
@@ -344,6 +346,7 @@ internal object YtdlpCarouselParser {
                             audioUrl = audioPair,
                             height = 0,
                             fps = 0,
+                            headers = fmtHeaders,
                         ),
                         score = score,
                     )
@@ -370,7 +373,33 @@ internal object YtdlpCarouselParser {
         } else {
             listOfNotNull(fallbackUnlabeled?.stream)
         }
-        return result to headers
+        val effectiveHeaders = if (rootHeaders.isNotEmpty()) {
+            rootHeaders
+        } else {
+            result.firstOrNull()?.headers.orEmpty()
+        }
+        return result to effectiveHeaders
+    }
+
+    private fun streamHeadersOf(obj: JSONObject, fallback: List<HttpHeader>): List<HttpHeader> {
+        val merged = linkedMapOf<String, HttpHeader>()
+        fallback.forEach { merged[it.name.lowercase()] = it }
+        obj.optJSONObject("http_headers")?.let { hdrs ->
+            val keys = hdrs.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val lower = k.lowercase()
+                if (lower !in SAFE_PUBLIC_HEADER_NAMES && lower != "cookie" && lower != "origin") continue
+                val v = hdrs.optString(k, "").trim()
+                if (v.isNotEmpty()) merged[lower] = HttpHeader(k, v)
+            }
+        }
+        // yt-dlp exposes CDN playback cookies (e.g. TikTok tt_chain_token) in the format/root `cookies` string
+        val cookieStr = obj.optString("cookies", "").trim()
+        if (cookieStr.isNotEmpty()) {
+            merged["cookie"] = HttpHeader("Cookie", cookieStr)
+        }
+        return merged.values.toList()
     }
 
     fun fallbackPlaylistThumbnail(obj: JSONObject): String? {

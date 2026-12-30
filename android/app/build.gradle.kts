@@ -12,8 +12,8 @@ android {
         applicationId = "com.toothpick.downloader"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.3.0"
+        versionCode = 4
+        versionName = "0.4.0"
 
         val requestedAbis = (project.findProperty("toothpick.abis") as? String)
             ?.split(",")

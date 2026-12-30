@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.3.0)"
+        description: "Release tag (e.g. v0.4.0)"
         required: true
-        default: "v0.3.0"
+        default: "v0.4.0"
 
 permissions:
   contents: write
@@ -119,13 +119,10 @@ jobs:
             cat > release_notes.md <<EOF
           ## Toothpick ${TAG}
 
-          ### Bug Fixes & Stability
-          - **Fixed Hybrid Engine (yt-dlp + FFmpeg) Crash in Release Build** — Preserved Apache Commons Compress, Commons IO, Jackson, and \`com.yausername\` classes under R8 minification so yt-dlp/FFmpeg initialization and updates work reliably in production release builds.
-          - **Fixed CDN Probe Size Mismatch Errors** — Rust single-stream downloader now validates against the actual \`GET\` response length instead of failing on CDNs whose \`HEAD\`/probe size differs.
-          - **Stabilized Media Sniffer** — Intercepts \`intent://\` and external app deep links (\`instagram://\`, \`fb://\`, \`tiktok://\`, etc.) to prevent \`net::ERR_UNKNOWN_URL_SCHEME\`, strips Meta/YouTube DASH byte-range chunks (\`bytestart\`/\`byteend\`) to download full videos cleanly, separates audio vs video tracks, generates readable filenames, and adds Back/Reload/Clear controls.
-
-          ### New Features
-          - **Auto Check Update Popup** — Automatically checks GitHub Releases on app launch and displays the full changelog with **Update Now** (auto-downloads & launches installer), **Later**, and **Don't show this today** options.
+          ### Bug Fixes & Improvements
+          - **Fixed In-App Video Preview HTTP Errors Across All Social Platforms** — Preserved per-stream CDN playback cookies (such as TikTok \`tt_chain_token\`) strictly for HTTPS trusted media hosts, added canonical platform \`Referer\` headers, added automatic fallback across quality tiers & paired audio tracks on playback errors, and moved playback error banners to a clean non-overlapping top pill with a Retry button.
+          - **Fixed TikTok & Social OAuth Login White Screen (Google / Third-Party Sign-In)** — Enabled multi-window popup WebViews (\`setSupportMultipleWindows(true)\` + \`onCreateWindow\` / \`onCloseWindow\`) so \`window.opener\` OAuth callbacks complete cleanly after 2FA approval on another device and auto-save credentials across TikTok, X/Twitter, Reddit, YouTube, Instagram, Facebook, and Threads.
+          - **Fixed "Browser or App May Not Be Secure" Error** — Switched Google Auth pages to a Google-trusted mobile User-Agent and stripped Android WebView \`; wv\` markers from in-app browser User-Agents.
 
           ### Download & Checksum
           - **APK:** \`${APK_NAME}\` (${SIZE})
