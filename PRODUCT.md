@@ -20,7 +20,7 @@ Toothpick adalah aplikasi Android media & file downloader Full On-Device yang ri
 
 ## Positioning
 
-Berbeda dari downloader berbasis wrapper berat atau server pihak ketiga, Toothpick memisahkan mesin jaringan/ekstraksi berkecepatan tinggi di Rust (adaptive multi-segment download + work-stealing, HTTP/2 & opsi HTTP/3, pre-alokasi I/O) dengan UI native Jetpack Compose dan modul `yt-dlp`/FFmpeg on-demand. Hasilnya: APK awal tetap ringan (< 20 MB), 100% privat di perangkat, dan cepat sejak cold start hingga share sheet.
+Toothpick memakai Rust untuk jaringan dan antrean, Jetpack Compose untuk antarmuka, serta `yt-dlp` dan FFmpeg untuk pengolahan media. Kedua modul media dibundel dan diinisialisasi saat diperlukan. Ukuran APK dasar < 20 MB merupakan target desain, bukan ukuran rilis yang sudah terverifikasi.
 
 ## Operating Context
 
@@ -31,7 +31,7 @@ Berbeda dari downloader berbasis wrapper berat atau server pihak ketiga, Toothpi
 
 ## Capabilities and Constraints
 
-- **Full On-Device:** Tidak ada backend server atau telemetri eksternal.
+- **Pemrosesan lokal:** File diproses di perangkat. Pemeriksaan tautan anonim tertentu dapat menghubungi layanan pihak ketiga; lihat [rincian privasi](README.md#privacy--security).
 - **Hybrid Extractor:** Extractor native Rust untuk TikTok, Reddit, X, Instagram, Threads, Facebook (video, audio, foto, carousel) + plugin on-demand `yt-dlp` & `FFmpeg` untuk YouTube dan 1000+ situs kompleks.
 - **Generic Grabber & Sniffer:** Multi-thread direct downloader + HTML parser + In-App WebView Media Sniffer (`.m3u8`, `.mpd`, file dinamis).
 - **BitTorrent / Magnet (No-Seed):** Mode download-only tanpa seeding P2P ke perangkat lain; memutus sesi swarm otomatis saat 100%.
@@ -52,8 +52,8 @@ Berbeda dari downloader berbasis wrapper berat atau server pihak ketiga, Toothpi
 
 1. **Kecepatan terasa di setiap titik:** Cold start cepat, Share Sheet instan, dan mesin unduhan Rust memaksimalkan bandwidth secara adaptif.
 2. **Alat menghilang ke dalam tugas:** Antarmuka mode Operate yang akrab, terprediksi, dan bebas dekorasi yang menghambat.
-3. **Ringan secara default, lengkap saat dibutuhkan:** APK dasar minimal; plugin berat (`yt-dlp`/FFmpeg) dan sesi login bersifat opsional/on-demand.
-4. **Privasi dan kendali penuh di perangkat:** Semua ekstraksi, cookie terenkripsi, dan file berada sepenuhnya di HP pengguna.
+3. **Inisialisasi sesuai kebutuhan:** Modul media tidak dijalankan saat aplikasi dibuka. Login bersifat opsional.
+4. **Privasi akun:** Cookie akun disimpan terenkripsi. Pemeriksaan dengan akun tidak memakai layanan ekstraksi pihak ketiga yang digunakan untuk tautan anonim.
 
 ## Accessibility & Inclusion
 

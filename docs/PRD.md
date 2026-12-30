@@ -1,5 +1,8 @@
 # Product Requirements Document (PRD): Toothpick
 
+> **Status:** Dokumen ini berisi target produk, bukan hasil pengujian. Implementasi saat ini membundel yt-dlp dan FFmpeg. Pemeriksaan anonim tertentu memakai layanan ekstraksi pihak ketiga. Lihat [README](../README.md#privacy--security) untuk perilaku aktual, batasan pemulihan, dan penyimpanan sesi.
+
+
 - **Nama Proyek:** Toothpick (`project_toothpick`)
 - **Platform:** Android Native (Min SDK API 26 / Android 8.0, Target API 35/36)
 - **Arsitektur:** Full On-Device — Rust Core (`cargo-ndk` + `UniFFI`) + Kotlin & Jetpack Compose

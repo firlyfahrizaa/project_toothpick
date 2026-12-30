@@ -35,27 +35,22 @@ pub async fn extract(
     raw_url: &str,
     extra_headers: &[HttpHeader],
 ) -> Result<ExtractedMedia, EngineError> {
+    extract_with_policy(client, raw_url, extra_headers, extra_headers.is_empty()).await
+}
+
+pub(super) async fn extract_with_policy(
+    client: &Client,
+    raw_url: &str,
+    extra_headers: &[HttpHeader],
+    allow_mirrors: bool,
+) -> Result<ExtractedMedia, EngineError> {
     let Some(tweet_id) = extract_tweet_id(raw_url) else {
         return Err(EngineError::InvalidUrl {
             detail: "Could not find X/Twitter status ID".to_string(),
         });
     };
 
-    // 1. Fast FxTwitter JSON API (~250ms, no auth, returns HD MP4 + photos)
-    let fx_url = format!("https://api.fxtwitter.com/status/{}", tweet_id);
-    if let Ok(resp) = client.get(&fx_url).timeout(Duration::from_secs(4)).send().await {
-        if resp.status().is_success() {
-            if let Ok(body) = resp.text().await {
-                if let Ok(parsed) = parse_fxtwitter_json(raw_url, &tweet_id, &body) {
-                    if !parsed.items.is_empty() {
-                        return Ok(parsed);
-                    }
-                }
-            }
-        }
-    }
-
-    // 2. Fallback: Twitter public syndication API
+    // Try the platform before anonymous third-party helpers.
     let token = ((tweet_id.parse::<u64>().unwrap_or(1) as f64 / 1e15) * std::f64::consts::PI)
         .to_string()
         .replace(['0', '.'], "");
@@ -80,21 +75,37 @@ pub async fn extract(
         }
     }
 
-    // 3. Fallback: VxTwitter JSON API
-    let vx_url = format!("https://api.vxtwitter.com/Twitter/status/{}", tweet_id);
-    if let Ok(resp) = client.get(&vx_url).timeout(Duration::from_secs(4)).send().await {
-        if resp.status().is_success() {
-            if let Ok(body) = resp.text().await {
-                if let Ok(parsed) = parse_vxtwitter_json(raw_url, &tweet_id, &body) {
-                    if !parsed.items.is_empty() {
-                        return Ok(parsed);
+    if allow_mirrors {
+        // 1. Fast FxTwitter JSON API (~250ms, no auth, returns HD MP4 + photos)
+        let fx_url = format!("https://api.fxtwitter.com/status/{}", tweet_id);
+        if let Ok(resp) = client.get(&fx_url).timeout(Duration::from_secs(4)).send().await {
+            if resp.status().is_success() {
+                if let Ok(body) = resp.text().await {
+                    if let Ok(parsed) = parse_fxtwitter_json(raw_url, &tweet_id, &body) {
+                        if !parsed.items.is_empty() {
+                            return Ok(parsed);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Fallback: VxTwitter JSON API
+        let vx_url = format!("https://api.vxtwitter.com/Twitter/status/{}", tweet_id);
+        if let Ok(resp) = client.get(&vx_url).timeout(Duration::from_secs(4)).send().await {
+            if resp.status().is_success() {
+                if let Ok(body) = resp.text().await {
+                    if let Ok(parsed) = parse_vxtwitter_json(raw_url, &tweet_id, &body) {
+                        if !parsed.items.is_empty() {
+                            return Ok(parsed);
+                        }
                     }
                 }
             }
         }
     }
 
-    // 4. Authenticated fallback for protected/private X accounts when auth_token + ct0 cookies are present
+    // Authenticated fallback for protected/private X accounts when auth_token + ct0 cookies are present
     if let Some(cookie) = find_cookie(extra_headers) {
         let has_auth = extract_cookie_val(cookie, "auth_token").is_some();
         if let (true, Some(ct0)) = (has_auth, extract_cookie_val(cookie, "ct0")) {

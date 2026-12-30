@@ -2,9 +2,9 @@
 
 # 🪡 Toothpick
 
-**100% On-Device Native Android Media, Social & Torrent Downloader**
+**Native Android Media, Social & Torrent Downloader**
 
-*Rust Core · Jetpack Compose Material 3 Expressive · Hybrid yt-dlp + FFmpeg · Zero Server Relay*
+*Rust Core · Jetpack Compose Material 3 Expressive · Hybrid yt-dlp + FFmpeg · Local Media Processing*
 
 [![Android](https://img.shields.io/badge/Android-8.0%2B%20(API%2026--35)-3DDC84?logo=android&logoColor=white)](android/)
 [![Rust](https://img.shields.io/badge/Rust-Core%20%2B%20UniFFI%200.28-000000?logo=rust&logoColor=white)](core/)
@@ -18,7 +18,7 @@
 
 ## Overview
 
-**Toothpick** is a fast, privacy-first, 100% on-device Android downloader engineered with a native **Rust** core (`toothpick-core`) and a **Jetpack Compose (Material 3 Expressive)** UI. Every inspection, extraction, multi-segment download, media transcode, and BitTorrent transfer runs directly on your phone—no cloud proxy, no tracking, no third-party backend.
+**Toothpick** is an Android downloader with a native **Rust** core (`toothpick-core`) and a **Jetpack Compose (Material 3 Expressive)** UI. Downloads, transcoding and BitTorrent transfers run on the phone. Some anonymous link checks use third-party services; see [Privacy & Security](#privacy--security).
 
 ## Features
 
@@ -68,7 +68,7 @@ project_toothpick/
 ├── core/                         # Rust core library (toothpick-core, UniFFI 0.28)
 │   └── src/
 │       ├── downloader.rs         # Multi-segment HTTP/HTTPS downloader + Content-Range guard
-│       ├── queue.rs              # SQLite WAL persistent download queue
+│       ├── store.rs              # SQLite WAL persistent download queue
 │       ├── torrent.rs            # Strict No-Seed BitTorrent engine (librqbit)
 │       └── extractors/           # Native extractors (youtube, tiktok, meta, twitter, reddit)
 ├── android/                      # Native Android app (Kotlin + Jetpack Compose)
@@ -97,7 +97,7 @@ project_toothpick/
 ### 1. Run Rust Unit Tests
 
 ```powershell
-cargo test --offline --manifest-path core/Cargo.toml
+cargo test --locked --manifest-path core/Cargo.toml --lib
 ```
 
 ### 2. Build Rust Native Libraries & UniFFI Bindings
@@ -114,7 +114,17 @@ cargo test --offline --manifest-path core/Cargo.toml
 ./scripts/build_rust.sh --bindings-only
 ```
 
-### 3. Build Android Debug APK
+### 3. Run Android unit tests without packaging an APK
+
+After generating the Kotlin bindings, run the following from `android/`:
+
+```powershell
+.\gradlew.bat :app:testReleaseUnitTest
+```
+
+On Linux/macOS use `./gradlew :app:testReleaseUnitTest`. Add `--offline` only when dependencies are already cached. JVM unit tests do not exercise the Android native library, MediaStore, WebView, or real device processes. Regenerate the Android native libraries after Rust changes before testing on a device.
+
+### 4. Build Android Debug APK
 
 ```powershell
 cd android
@@ -133,9 +143,15 @@ cd android
 
 ## Privacy & Security
 
-- **100% On-Device**: No analytics, no telemetry, and no external extraction proxy servers for authenticated accounts.
-- **Encrypted Storage**: All saved social cookies are encrypted at rest with **Android Keystore AES-256-GCM**.
-- **Strict No-Seed**: BitTorrent downloads never upload or seed data to peers.
+- **Anonymous link checks:** TikWM can receive a TikTok URL without its query or fragment. If first-party extraction fails, FxTwitter/VxTwitter can receive an X status ID and rxddit can receive a Reddit post path. These services can see the requesting IP address. Do not submit confidential links as anonymous lookups.
+- **Account-based link checks:** The native extractor skips those helpers for all attempts, including anonymous retries within the same account flow. Platform endpoints, CDNs and yt-dlp may still make network requests.
+- **Session storage:** Saved cookie jars are encrypted with Android Keystore AES-256-GCM. yt-dlp needs a temporary plaintext file in private cache; the app removes it after use and cleans up leftovers at startup. The native queue keeps sensitive request headers in memory only. Source URLs (including signed query parameters) can still appear in the native queue.
+
+## Recovery and file removal
+
+- Native transfers that require session headers need a fresh link check after process death. New torrent jobs retain the selected file indices; older records cannot recover a selection that was never stored.
+- yt-dlp and FFmpeg jobs support cancellation, not pause/resume. Their history is separate from the native queue. Interrupted jobs are marked failed after a restart, not automatically restarted.
+- Removing a library entry without deleting files leaves the media intact. Public copies are tracked by exact export URI, not by title. Copies exported before this change have no recorded URI and must be removed manually from Downloads.
 
 ## License
 

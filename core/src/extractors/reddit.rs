@@ -25,16 +25,26 @@ pub async fn extract(
     raw_url: &str,
     extra_headers: &[HttpHeader],
 ) -> Result<ExtractedMedia, EngineError> {
+    extract_with_policy(client, raw_url, extra_headers, extra_headers.is_empty()).await
+}
+
+pub(super) async fn extract_with_policy(
+    client: &Client,
+    raw_url: &str,
+    extra_headers: &[HttpHeader],
+    allow_mirrors: bool,
+) -> Result<ExtractedMedia, EngineError> {
     let parsed = Url::parse(raw_url.trim()).map_err(|e| EngineError::InvalidUrl {
         detail: e.to_string(),
     })?;
-    let cookie = find_cookie(extra_headers);
+    let cookie = find_cookie(extra_headers).filter(|_| trusted_reddit_url(&parsed));
     let needs_redirect = parsed.host_str().unwrap_or("").contains("redd.it")
         || parsed.path().contains("/s/");
 
     let canonical = if needs_redirect {
         resolve_reddit_redirect(client, raw_url.trim(), cookie)
             .await
+            .filter(trusted_reddit_url)
             .unwrap_or(parsed)
     } else {
         parsed
@@ -70,28 +80,7 @@ pub async fn extract(
         }
     }
 
-    // 2. Fallback: rxddit.com open embed proxy (bypasses Reddit .json 403 without login)
-    if let Some(rx_url) = build_rxddit_url(&canonical) {
-        if let Ok(resp) = client
-            .get(&rx_url)
-            .timeout(Duration::from_secs(5))
-            .header("User-Agent", EMBED_BOT_UA)
-            .header("Accept", "text/html,application/xhtml+xml")
-            .send()
-            .await
-        {
-            if resp.status().is_success() {
-                if let Ok(html) = resp.text().await {
-                    let media = parse_reddit_html(canonical.as_str(), &html);
-                    if !media.items.is_empty() {
-                        return Ok(media);
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. Fallback: Desktop Chrome Shreddit HTML (extracts shreddit-post / packaged-media-json / i.redd.it)
+    // Fallback: Desktop Chrome Shreddit HTML (extracts shreddit-post / packaged-media-json / i.redd.it)
     let mut html_req = client
         .get(canonical.as_str())
         .timeout(Duration::from_secs(6))
@@ -114,6 +103,27 @@ pub async fn extract(
                 let media = parse_reddit_html(canonical.as_str(), &html);
                 if !media.items.is_empty() {
                     return Ok(media);
+                }
+            }
+        }
+    }
+
+    // Try the embed service only after first-party requests have failed.
+    if let Some(rx_url) = build_rxddit_url(&canonical).filter(|_| allow_mirrors) {
+        if let Ok(resp) = client
+            .get(&rx_url)
+            .timeout(Duration::from_secs(5))
+            .header("User-Agent", EMBED_BOT_UA)
+            .header("Accept", "text/html,application/xhtml+xml")
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(html) = resp.text().await {
+                    let media = parse_reddit_html(canonical.as_str(), &html);
+                    if !media.items.is_empty() {
+                        return Ok(media);
+                    }
                 }
             }
         }
@@ -166,7 +176,16 @@ fn build_reddit_json_url(url: &Url, target_host: &str) -> String {
     clean.to_string()
 }
 
+fn trusted_reddit_url(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.username().is_empty() && url.password().is_none() && url.port().is_none()
+        && url.host_str().is_some_and(|h| h == "redd.it" || h == "reddit.com" || h.ends_with(".reddit.com"))
+}
+
 fn build_rxddit_url(url: &Url) -> Option<String> {
+    if !trusted_reddit_url(url) {
+        return None;
+    }
     let mut clean = url.clone();
     clean.set_host(Some("rxddit.com")).ok()?;
     clean.set_query(None);
@@ -525,6 +544,15 @@ pub fn parse_reddit_json(source_url: &str, body: &str) -> Result<ExtractedMedia,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_untrusted_reddit_redirects_and_mirror_inputs() {
+        for link in ["http://reddit.com/", "https://reddit.com.evil.test/", "https://a:b@reddit.com/"] {
+            let url = Url::parse(link).unwrap();
+            assert!(!trusted_reddit_url(&url));
+            assert!(build_rxddit_url(&url).is_none());
+        }
+    }
 
     #[test]
     fn builds_old_reddit_json_and_rxddit_urls() {

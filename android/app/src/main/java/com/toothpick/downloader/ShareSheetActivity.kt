@@ -94,7 +94,8 @@ private fun QuickShareBottomSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var loading by remember { mutableStateOf(true) }
-    var inspection by remember { mutableStateOf<HybridInspection?>(null) }
+    var inspection by remember(url) { mutableStateOf<HybridInspection?>(null) }
+    var activeAccountId by remember(url) { mutableStateOf<String?>(null) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     val selectedIds = remember { mutableStateListOf<String>() }
     var ytdlpAudioMode by remember { mutableStateOf(false) }
@@ -105,8 +106,9 @@ private fun QuickShareBottomSheet(
     LaunchedEffect(url) {
         loading = true
         errorMsg = null
-        repository.inspectHybrid(url)
-            .onSuccess { res ->
+        repository.inspectHybridWithAccount(url)
+            .onSuccess { (res, accountId) ->
+                activeAccountId = accountId
                 inspection = res
                 when (res) {
                     is HybridInspection.Native -> {
@@ -237,14 +239,14 @@ private fun QuickShareBottomSheet(
                         ) {
                             FilledTonalButton(
                                 onClick = {
-                                    repository.enqueueAsset(media.items.first())
+                                    repository.enqueueAssets(listOf(media.items.first()), activeAccountId)
                                     onDismiss()
                                 },
                                 modifier = Modifier.height(48.dp),
                             ) { Text("1-Tap Best") }
                             Button(
                                 onClick = {
-                                    repository.enqueueAssets(media.items.filter { it.id in selectedIds })
+                                    repository.enqueueAssets(media.items.filter { it.id in selectedIds }, activeAccountId)
                                     onDismiss()
                                 },
                                 enabled = selectedIds.isNotEmpty(),
@@ -364,7 +366,7 @@ private fun QuickShareBottomSheet(
                             FilledTonalButton(
                                 onClick = {
                                     info.options.firstOrNull()?.let { best ->
-                                        repository.enqueueYtdlp(info, best, includeSubtitles, allowPlaylist)
+                                        repository.enqueueYtdlp(info, best, includeSubtitles, allowPlaylist, accountId = activeAccountId)
                                     }
                                     onDismiss()
                                 },
@@ -373,7 +375,7 @@ private fun QuickShareBottomSheet(
                             Button(
                                 onClick = {
                                     selectedYtdlpOption?.let { chosen ->
-                                        repository.enqueueYtdlp(info, chosen, includeSubtitles, allowPlaylist)
+                                        repository.enqueueYtdlp(info, chosen, includeSubtitles, allowPlaylist, accountId = activeAccountId)
                                     }
                                     onDismiss()
                                 },

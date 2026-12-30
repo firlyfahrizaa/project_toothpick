@@ -507,8 +507,8 @@ private fun GrabScreen(
                             val previewThumb = media.thumbnailUrl
                                 ?: photos.firstOrNull()?.url
                             val previewVideo = videos.firstOrNull()?.url
-                            val previewHeaders = videos.firstOrNull()?.headers
-                                ?: photos.firstOrNull()?.headers
+                            val previewHeaders = (videos.firstOrNull()?.headers
+                                ?: photos.firstOrNull()?.headers)?.filterNot { it.name.equals("X-Live-Clip-Url", true) }
                                 ?: emptyList()
                             MediaPreviewBanner(
                                 thumbnailUrl = previewThumb,
@@ -778,6 +778,7 @@ private fun GrabScreen(
                                                 audio = audios.firstOrNull(),
                                                 durationSec = livePhotoDurationSec,
                                                 loopContinuous = livePhotoLoop,
+                                                accountId = activeAccountId,
                                             )
                                             repository.clearGrab()
                                         }

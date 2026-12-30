@@ -20,6 +20,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.ConcurrentHashMap
@@ -131,21 +132,30 @@ class DownloadRepository(private val appContext: Context) {
 
     private val _grabState = MutableStateFlow(GrabUiState())
     val grabState: StateFlow<GrabUiState> = _grabState
+    private var inspectionJob: Job? = null
+
+    private fun invalidateInspection(platformKey: String? = null) {
+        val url = _grabState.value.urlInput
+        if (platformKey != null && cookieJar.platformKeyForUrl(url) != platformKey) return
+        inspectionJob?.cancel()
+        _grabState.value = GrabUiState(urlInput = url)
+    }
 
     fun updateGrabUrl(url: String) {
-        _grabState.update { cur ->
-            if (cur.urlInput == url) cur
-            else cur.copy(urlInput = url, inspection = null, extractError = null, activeAccountId = null)
-        }
+        if (_grabState.value.urlInput == url) return
+        inspectionJob?.cancel()
+        _grabState.value = GrabUiState(urlInput = url)
     }
 
     fun clearGrab() {
+        inspectionJob?.cancel()
         _grabState.value = GrabUiState()
     }
 
     fun checkGrabLink(urlOverride: String? = null) {
         val target = (urlOverride ?: _grabState.value.urlInput).trim()
         if (target.isBlank()) return
+        inspectionJob?.cancel()
         _grabState.update {
             it.copy(
                 urlInput = target,
@@ -155,10 +165,11 @@ class DownloadRepository(private val appContext: Context) {
                 activeAccountId = null,
             )
         }
-        scope.launch {
+        inspectionJob = scope.launch {
             inspectHybridWithAccount(target)
                 .onSuccess { (res, winningAccountId) ->
                     _grabState.update { cur ->
+                        if (!isActive || cur.urlInput != target) return@update cur
                         when (res) {
                             is HybridInspection.Native -> {
                                 val items = res.media.items
@@ -217,6 +228,7 @@ class DownloadRepository(private val appContext: Context) {
                 }
                 .onFailure { err ->
                     _grabState.update {
+                        if (!isActive || it.urlInput != target) return@update it
                         it.copy(inspecting = false, extractError = err.message ?: "Check failed")
                     }
                 }
@@ -360,14 +372,29 @@ class DownloadRepository(private val appContext: Context) {
         runCatching { engine.probe(url.trim()) }
     }
 
-    suspend fun extract(url: String): Result<ExtractedMedia> = withContext(Dispatchers.IO) {
-        runCatching { engine.extract(url.trim()) }
+    private fun extractNative(url: String, accountId: String?, allowMirrors: Boolean): ExtractedMedia {
+        val media = if (allowMirrors && accountId == null) {
+            engine.extract(url)
+        } else {
+            val cookie = accountId?.let { cookieJar.getCookieHeaderForAccount(it, url) }
+            val headers = cookie?.let { listOf(HttpHeader("Cookie", it)) }.orEmpty()
+            engine.extractWithHeaders(url, headers)
+        }
+        // A carousel can preview several CDN hosts with the same headers. Never share page credentials.
+        return media.copy(items = media.items.map { asset ->
+            asset.copy(headers = asset.headers.filterNot {
+                it.name.equals("Cookie", true) || it.name.equals("Authorization", true)
+            })
+        })
     }
 
-    suspend fun inspectHybrid(url: String): Result<HybridInspection> =
-        inspectHybridWithAccount(url).map { it.first }
+    suspend fun extract(url: String): Result<ExtractedMedia> = withContext(Dispatchers.IO) {
+        val trimmed = url.trim()
+        val account = cookieJar.candidateAccountsForUrl(trimmed).firstOrNull()
+        runCatching { extractNative(trimmed, account?.id, allowMirrors = account == null) }
+    }
 
-    private suspend fun inspectHybridWithAccount(url: String): Result<Pair<HybridInspection, String?>> =
+    internal suspend fun inspectHybridWithAccount(url: String): Result<Pair<HybridInspection, String?>> =
         withContext(Dispatchers.IO) {
             val trimmed = url.trim()
             if (isTorrentInput(trimmed)) {
@@ -390,13 +417,11 @@ class DownloadRepository(private val appContext: Context) {
 
             var lastError: Throwable? = null
             for (accountId in attempts) {
-                val cookieHeader = accountId?.let { cookieJar.getCookieHeaderForAccount(it, trimmed) }
-                val extractHeaders = if (!cookieHeader.isNullOrBlank()) {
-                    listOf(HttpHeader("Cookie", cookieHeader))
-                } else {
-                    emptyList()
+                ensureActive()
+                val nativeAttempt = runCatching {
+                    extractNative(trimmed, accountId, allowMirrors = candidates.isEmpty())
                 }
-                val nativeAttempt = runCatching { engine.extractWithHeaders(trimmed, extractHeaders) }
+                ensureActive()
                 val nativeRes = nativeAttempt.getOrNull()
                 if (nativeRes != null && nativeRes.items.isNotEmpty() && !nativeRes.requiresYtdlpFallback) {
                     // Fast-path: native Rust YouTube InnerTube (~250ms) -> present full Video MP4 + 3 MP3 UI.
@@ -560,7 +585,7 @@ class DownloadRepository(private val appContext: Context) {
                 hasSubtitles = false,
                 options = listOf(opt),
             )
-            enqueueYtdlp(info, opt)
+            enqueueYtdlp(info, opt, accountId = cookieJar.candidateAccountsForUrl(res.url).firstOrNull()?.id)
         } else {
             enqueue(res.url, null, res.toHeaders())
         }
@@ -581,20 +606,25 @@ class DownloadRepository(private val appContext: Context) {
     }
 
     fun selectPlatformAccount(platformKey: String, accountId: String?) {
+        if (selectedAccountByPlatform.value[platformKey] == accountId) return
+        invalidateInspection(platformKey)
         cookieJar.selectAccount(platformKey, accountId)
     }
 
     fun deleteAccount(accountId: String) {
+        savedAccounts.value.find { it.id == accountId }?.let { invalidateInspection(it.platformKey) }
         cookieJar.deleteAccount(accountId)
         _messages.tryEmit("Removed saved account")
     }
 
     fun clearCookies(platformKey: String) {
+        invalidateInspection(platformKey)
         cookieJar.clearPlatform(platformKey)
         _messages.tryEmit("Cleared $platformKey session")
     }
 
     fun clearAllCookies() {
+        invalidateInspection()
         cookieJar.clearAll()
         _messages.tryEmit("Cleared all saved sessions & WebView cookies")
     }
@@ -678,8 +708,7 @@ class DownloadRepository(private val appContext: Context) {
         _messages.tryEmit("Started: ${effectiveOption.label}")
 
         launchHybrid(initialItem) { outputDir ->
-            val selected = accountId ?: cookieJar.candidateAccountsForUrl(info.sourceUrl).firstOrNull()?.id
-            cookieJar.withTemporaryCookies(selected) { file ->
+            cookieJar.withTemporaryCookies(accountId) { file ->
                 val req = YtdlpDownloadRequest(
                     id = jobId,
                     url = info.sourceUrl,
@@ -724,6 +753,7 @@ class DownloadRepository(private val appContext: Context) {
         audio: MediaAsset?,
         durationSec: Int,
         loopContinuous: Boolean = false,
+        accountId: String? = null,
     ) {
         if (photos.isEmpty()) return
         val dur = durationSec.coerceIn(3, 60)
@@ -754,8 +784,8 @@ class DownloadRepository(private val appContext: Context) {
             ytdlpEngine.renderLivePhotoVideo(
                 jobId = jobId,
                 title = title,
-                photos = photos.map { it.url to assetHeaders(it) },
-                audio = audio?.let { it.url to assetHeaders(it) },
+                photos = photos.map { it.url to assetHeaders(it, accountId, includeClip = true) },
+                audio = audio?.let { it.url to assetHeaders(it, accountId, includeClip = true) },
                 durationSec = dur,
                 outputDir = outputDir,
                 loopContinuous = loopContinuous,
@@ -777,15 +807,14 @@ class DownloadRepository(private val appContext: Context) {
         }
     }
 
-    private fun assetHeaders(asset: MediaAsset, accountId: String? = null): List<HttpHeader> {
-        // Extractors may copy the page headers to a different CDN. Re-scope cookies to the actual file.
-        val headers = asset.headers.filterNot { it.name.equals("Cookie", true) }
-        val cookie = if (accountId != null) cookieJar.getCookieHeaderForAccount(accountId, asset.url)
-            else cookieJar.getCookieHeaderForUrl(asset.url)
+    private fun assetHeaders(asset: MediaAsset, accountId: String?, includeClip: Boolean = false): List<HttpHeader> {
+        val headers = asset.headers.filterNot {
+            it.name.equals("Cookie", true) || it.name.equals("Authorization", true) ||
+                (!includeClip && it.name.equals("X-Live-Clip-Url", true))
+        }
+        val cookie = accountId?.let { cookieJar.getCookieHeaderForAccount(it, asset.url) }
         return if (cookie == null) headers else headers + HttpHeader("Cookie", cookie)
     }
-
-    fun enqueueAsset(asset: MediaAsset) = enqueueAssets(listOf(asset))
 
     fun enqueueAssets(
         assets: List<MediaAsset>,
@@ -872,7 +901,10 @@ class DownloadRepository(private val appContext: Context) {
         scope.launch {
             var queued = 0
             for (u in clean) {
-                val extracted = runCatching { engine.extract(u) }.getOrNull()
+                val account = cookieJar.candidateAccountsForUrl(u).firstOrNull()
+                val extracted = runCatching {
+                    extractNative(u, account?.id, allowMirrors = account == null)
+                }.getOrNull()
                 if (extracted != null && extracted.items.isNotEmpty()) {
                     val best = extracted.items.first()
                     runCatching {
@@ -880,7 +912,7 @@ class DownloadRepository(private val appContext: Context) {
                             url = best.url,
                             filenameOverride = best.filename,
                             saveDir = stagingDir.absolutePath,
-                            headers = assetHeaders(best),
+                            headers = assetHeaders(best, account?.id),
                         )
                     }.onSuccess { queued++ }
                 } else {

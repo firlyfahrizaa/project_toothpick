@@ -87,7 +87,7 @@ pub fn detect_platform(raw_url: &str) -> Platform {
 }
 
 pub async fn extract_media(client: &Client, raw_url: &str) -> Result<ExtractedMedia, EngineError> {
-    extract_media_with_headers(client, raw_url, &[]).await
+    extract_impl(client, raw_url, &[], true).await
 }
 
 pub async fn extract_media_with_headers(
@@ -95,13 +95,23 @@ pub async fn extract_media_with_headers(
     raw_url: &str,
     extra_headers: &[HttpHeader],
 ) -> Result<ExtractedMedia, EngineError> {
+    // Even an anonymous retry in an account flow must not disclose the link to a mirror.
+    extract_impl(client, raw_url, extra_headers, false).await
+}
+
+async fn extract_impl(
+    client: &Client,
+    raw_url: &str,
+    extra_headers: &[HttpHeader],
+    allow_mirrors: bool,
+) -> Result<ExtractedMedia, EngineError> {
     let trimmed = raw_url.trim();
     let platform = detect_platform(trimmed);
 
     match platform {
-        Platform::TikTok => tiktok::extract(client, trimmed).await,
-        Platform::Reddit => reddit::extract(client, trimmed, extra_headers).await,
-        Platform::TwitterX => twitter::extract(client, trimmed, extra_headers).await,
+        Platform::TikTok => tiktok::extract_with_policy(client, trimmed, allow_mirrors).await,
+        Platform::Reddit => reddit::extract_with_policy(client, trimmed, extra_headers, allow_mirrors).await,
+        Platform::TwitterX => twitter::extract_with_policy(client, trimmed, extra_headers, allow_mirrors).await,
         Platform::Instagram => meta::extract_instagram(client, trimmed, extra_headers).await,
         Platform::Threads => meta::extract_threads(client, trimmed, extra_headers).await,
         Platform::Facebook => meta::extract_facebook(client, trimmed, extra_headers).await,

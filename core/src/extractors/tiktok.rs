@@ -8,23 +8,47 @@ use crate::extractors::extract_tag_inner;
 use crate::model::{EngineError, ExtractedMedia, HttpHeader, MediaAsset, MediaCategory, Platform};
 
 pub async fn extract(client: &Client, raw_url: &str) -> Result<ExtractedMedia, EngineError> {
-    // 1) Fast TikWM JSON API (~300ms): returns HD no-watermark video, photo slideshow, and MP3 sound
-    if let Ok(api_url) = url::Url::parse_with_params(
-        "https://www.tikwm.com/api/",
-        &[("url", raw_url), ("hd", "1")],
-    ) {
-        if let Ok(resp) = client
-            .get(api_url)
-            .timeout(Duration::from_secs(6))
-            .header("Referer", "https://www.tikwm.com/")
-            .send()
-            .await
-        {
-            if resp.status().is_success() {
-                if let Ok(body) = resp.text().await {
-                    if let Ok(parsed) = parse_tikwm_json(raw_url, &body) {
-                        if !parsed.items.is_empty() {
-                            return Ok(parsed);
+    extract_with_policy(client, raw_url, true).await
+}
+
+fn mirror_link(raw_url: &str) -> Option<url::Url> {
+    let mut url = url::Url::parse(raw_url).ok()?;
+    let host = url.host_str()?;
+    if !matches!(url.scheme(), "https" | "http")
+        || !(host == "tiktok.com" || host.ends_with(".tiktok.com"))
+        || !url.username().is_empty() || url.password().is_some() || url.port().is_some()
+    {
+        return None;
+    }
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(url)
+}
+
+pub(super) async fn extract_with_policy(
+    client: &Client,
+    raw_url: &str,
+    allow_mirrors: bool,
+) -> Result<ExtractedMedia, EngineError> {
+    // Only anonymous requests may use TikWM for Live Photo motion clips.
+    if let Some(public_url) = mirror_link(raw_url).filter(|_| allow_mirrors) {
+        if let Ok(api_url) = url::Url::parse_with_params(
+            "https://www.tikwm.com/api/",
+            &[("url", public_url.as_str()), ("hd", "1")],
+        ) {
+            if let Ok(resp) = client
+                .get(api_url)
+                .timeout(Duration::from_secs(6))
+                .header("Referer", "https://www.tikwm.com/")
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(body) = resp.text().await {
+                        if let Ok(parsed) = parse_tikwm_json(raw_url, &body) {
+                            if !parsed.items.is_empty() {
+                                return Ok(parsed);
+                            }
                         }
                     }
                 }
@@ -32,7 +56,7 @@ pub async fn extract(client: &Client, raw_url: &str) -> Result<ExtractedMedia, E
         }
     }
 
-    // 2) Fallback: direct TikTok HTML rehydration JSON
+    // Direct TikTok HTML rehydration JSON
     let resp = client
         .get(raw_url)
         .timeout(Duration::from_secs(8))
@@ -431,6 +455,14 @@ pub fn parse_rehydration_json(source_url: &str, json_str: &str) -> Result<Extrac
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mirror_links_exclude_query_fragment_credentials_and_foreign_hosts() {
+        let clean = super::mirror_link("https://vm.tiktok.com/post/?token=private#fragment").unwrap();
+        assert_eq!(clean.as_str(), "https://vm.tiktok.com/post/");
+        assert!(super::mirror_link("https://user:secret@www.tiktok.com/post/").is_none());
+        assert!(super::mirror_link("https://tiktok.com.evil.test/post/").is_none());
+    }
 
     #[test]
     fn parses_tikwm_live_images_motion_clip_header() {
