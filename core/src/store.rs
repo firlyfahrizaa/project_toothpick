@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -16,6 +17,63 @@ pub fn now_ms() -> i64 {
 
 pub struct Store {
     conn: Mutex<Connection>,
+    session_headers: Mutex<HashMap<String, Vec<HttpHeader>>>,
+}
+
+const SESSION_ONLY: &str = r#"{"session_required":true}"#;
+
+fn persistent_headers(headers: &[HttpHeader]) -> Result<Option<String>, EngineError> {
+    if headers.is_empty() {
+        return Ok(None);
+    }
+    // Unknown headers (including custom authorization schemes) stay in memory.
+    if headers.iter().any(|h| {
+        !matches!(
+            h.name.to_ascii_lowercase().as_str(),
+            "user-agent" | "accept" | "accept-language" | "origin" | "referer"
+        )
+    }) {
+        return Ok(Some(SESSION_ONLY.to_owned()));
+    }
+    serde_json::to_string(headers).map(Some).map_err(db_error)
+}
+
+fn migrate_headers(conn: &mut Connection) -> Result<(), EngineError> {
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(db_error)?;
+    if version >= 1 {
+        return Ok(());
+    }
+    conn.execute_batch("PRAGMA secure_delete = ON;")
+        .map_err(db_error)?;
+    let tx = conn.transaction().map_err(db_error)?;
+    {
+        let mut stmt = tx
+            .prepare("SELECT id, headers_json FROM downloads WHERE headers_json IS NOT NULL")
+            .map_err(db_error)?;
+        let mut rows = stmt.query([]).map_err(db_error)?;
+        while let Some(row) = rows.next().map_err(db_error)? {
+            let id: String = row.get(0).map_err(db_error)?;
+            let old: String = row.get(1).map_err(db_error)?;
+            let safe = match serde_json::from_str::<Vec<HttpHeader>>(&old) {
+                Ok(headers) => persistent_headers(&headers)?,
+                Err(_) => Some(SESSION_ONLY.to_owned()),
+            };
+            if safe.as_deref() != Some(&old) {
+                tx.execute(
+                    "UPDATE downloads SET headers_json=?1 WHERE id=?2",
+                    params![safe, id],
+                )
+                .map_err(db_error)?;
+            }
+        }
+    }
+    tx.execute_batch("PRAGMA user_version = 1;")
+        .map_err(db_error)?;
+    tx.commit().map_err(db_error)?;
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .map_err(db_error)
 }
 
 impl Store {
@@ -27,7 +85,7 @@ impl Store {
                 })?;
             }
         }
-        let conn = Connection::open(db_path).map_err(|e| EngineError::Database {
+        let mut conn = Connection::open(db_path).map_err(|e| EngineError::Database {
             detail: e.to_string(),
         })?;
         conn.execute_batch(
@@ -70,8 +128,10 @@ impl Store {
             }
         }
 
+        migrate_headers(&mut conn)?;
         let store = Self {
             conn: Mutex::new(conn),
+            session_headers: Mutex::new(HashMap::new()),
         };
         store.recover_interrupted()?;
         Ok(store)
@@ -101,11 +161,7 @@ impl Store {
         let conn = self.conn.lock().map_err(|e| EngineError::Database {
             detail: e.to_string(),
         })?;
-        let headers_json = if headers.is_empty() {
-            None
-        } else {
-            serde_json::to_string(headers).ok()
-        };
+        let headers_json = persistent_headers(headers)?;
         let selection = if files.is_empty() {
             None
         } else {
@@ -137,6 +193,12 @@ impl Store {
         .map_err(|e| EngineError::Database {
             detail: e.to_string(),
         })?;
+        if headers_json.as_deref() == Some(SESSION_ONLY) {
+            self.session_headers
+                .lock()
+                .map_err(db_error)?
+                .insert(item.id.clone(), headers.to_vec());
+        }
         Ok(())
     }
 
@@ -178,10 +240,19 @@ impl Store {
             .map_err(|e| EngineError::Database {
                 detail: e.to_string(),
             })?;
-        Ok(json
-            .flatten()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default())
+        match json.flatten().as_deref() {
+            None => Ok(Vec::new()),
+            Some(SESSION_ONLY) => self
+                .session_headers
+                .lock()
+                .map_err(db_error)?
+                .get(id)
+                .cloned()
+                .ok_or_else(|| EngineError::InvalidState {
+                    detail: "Session expired. Check the link again to refresh access.".into(),
+                }),
+            Some(value) => serde_json::from_str(value).map_err(db_error),
+        }
     }
 
     pub fn update_metadata(
@@ -249,6 +320,12 @@ impl Store {
         .map_err(|e| EngineError::Database {
             detail: e.to_string(),
         })?;
+        if matches!(
+            status,
+            DownloadStatus::Completed | DownloadStatus::Cancelled
+        ) {
+            self.session_headers.lock().map_err(db_error)?.remove(id);
+        }
         Ok(())
     }
 
@@ -321,6 +398,7 @@ impl Store {
             .map_err(|e| EngineError::Database {
                 detail: e.to_string(),
             })?;
+        self.session_headers.lock().map_err(db_error)?.remove(id);
         Ok(())
     }
 

@@ -239,7 +239,12 @@ impl ToothpickEngine {
             error_message: None,
         });
 
-        self.spawn_download(id, save_dir, filename_override_flag(&item.filename));
+        self.spawn_download(
+            id,
+            save_dir,
+            filename_override_flag(&item.filename),
+            headers,
+        );
         Ok(item)
     }
 
@@ -292,6 +297,7 @@ impl ToothpickEngine {
         } else {
             None
         };
+        let headers = self.store.load_headers(&id)?;
         if !self.store.queue_for_resume(&id)? {
             return Ok(());
         }
@@ -307,7 +313,12 @@ impl ToothpickEngine {
         if torrent {
             self.spawn_torrent_download(id, item.save_path, selection);
         } else {
-            self.spawn_download(id, save_dir, filename_override_flag(&item.filename));
+            self.spawn_download(
+                id,
+                save_dir,
+                filename_override_flag(&item.filename),
+                headers,
+            );
         }
         Ok(())
     }
@@ -557,7 +568,13 @@ impl ToothpickEngine {
         });
     }
 
-    fn spawn_download(&self, id: String, save_dir: String, keep_existing_name: bool) {
+    fn spawn_download(
+        &self,
+        id: String,
+        save_dir: String,
+        keep_existing_name: bool,
+        extra_headers: Vec<HttpHeader>,
+    ) {
         let token = CancellationToken::new();
         let stop_reason = Arc::new(Mutex::new(None));
         if let Ok(mut guard) = self.active.lock() {
@@ -625,7 +642,6 @@ impl ToothpickEngine {
                 error_message: None,
             });
 
-            let extra_headers = store.load_headers(&id).unwrap_or_default();
             let probe = tokio::select! {
                 _ = token.cancelled() => {
                     finish_stopped(&store, &active, &id, &stop_reason, &emit_event);
@@ -699,7 +715,8 @@ impl ToothpickEngine {
 
             let res = download_file(
                 client,
-                probe.url,
+                // Let the HTTP client apply its redirect header policy on every request.
+                item.url,
                 final_path.clone(),
                 probe.total_bytes,
                 probe.accept_ranges,
@@ -949,6 +966,37 @@ mod tests {
             drop(engine);
             std::fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[test]
+    fn private_headers_never_enter_sqlite_and_old_sessions_are_scrubbed() {
+        let (root, config, item) = fixture();
+        let store = Store::open(&config.db_path).unwrap();
+        let private = vec![HttpHeader {
+            name: "cOoKie".into(),
+            value: "private-test-session".into(),
+        }];
+        store.insert(&item, &private, &[]).unwrap();
+        assert_eq!(
+            store.load_headers(&item.id).unwrap()[0].value,
+            private[0].value
+        );
+        drop(store);
+        let conn = rusqlite::Connection::open(&config.db_path).unwrap();
+        let raw: String = conn
+            .query_row("SELECT headers_json FROM downloads", [], |row| row.get(0))
+            .unwrap();
+        assert!(!raw.contains("private-test-session"));
+        conn.execute_batch("PRAGMA user_version=0; UPDATE downloads SET headers_json='[{\"name\":\"Authorization\",\"value\":\"legacy-test-secret\"}]';").unwrap();
+        drop(conn);
+        let store = Store::open(&config.db_path).unwrap();
+        assert!(store.load_headers(&item.id).is_err());
+        drop(store);
+        let bytes = std::fs::read(&config.db_path).unwrap();
+        assert!(!bytes
+            .windows(b"legacy-test-secret".len())
+            .any(|w| w == b"legacy-test-secret"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
