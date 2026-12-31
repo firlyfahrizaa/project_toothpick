@@ -1,14 +1,74 @@
 package com.toothpick.downloader.ui
 
 import com.toothpick.downloader.hybrid.YtdlpCarouselParser
+import com.toothpick.downloader.hybrid.YtdlpMediaInfo
+import com.toothpick.downloader.hybrid.nativePreviewAudioTracks
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import uniffi.toothpick_core.HttpHeader
+import java.util.Locale
 
 class MediaPreviewHeadersTest {
+
+    @Test
+    fun nativeTracksKeepTheSignedStreamAgentButNeverBecomePlaybackHeaders() {
+        val metadata = HttpHeader("X-Preview-Audio-Tracks", """[
+            {"language":"en","url":"https://cdn/en"},
+            {"language":"PT_BR","url":"https://cdn/br"},
+            {"language":"pt-br","url":"https://cdn/duplicate"},
+            {"language":"fr","url":"file:///local"}
+        ]""")
+        val agent = HttpHeader("User-Agent", "Preview client")
+        val headers = listOf(metadata, agent, HttpHeader("Cookie", "page=secret"))
+        val tracks = nativePreviewAudioTracks(headers)
+        assertEquals(listOf("en", "pt-br"), tracks.map { it.language })
+        assertEquals("https://cdn/br", tracks.last().url)
+        assertTrue(tracks.all { it.headers == listOf(agent) })
+        assertEquals(listOf(agent), sanitizePreviewHeaders(headers))
+        assertTrue(nativePreviewAudioTracks(listOf(metadata.copy(value = "invalid"))).isEmpty())
+        assertEquals("Portuguese (Brazil)", audioLanguageName("pt-br", Locale.ENGLISH))
+    }
+
+    @Test
+    fun youtubePreviewKeepsOneAudioSourcePerLanguageAlongsideMuxedAndDashVideo() {
+        val preview = YtdlpCarouselParser.extractPreviewStreams(JSONObject("""
+            {"cookies":"page=secret","formats":[
+              {"url":"https://cdn/muxed","height":360,"ext":"mp4","vcodec":"avc1","acodec":"aac"},
+              {"url":"https://cdn/dash","height":720,"ext":"mp4","vcodec":"avc1","acodec":"none"},
+              {"url":"https://cdn/id-low","language":"id","vcodec":"none","ext":"m4a","abr":64},
+              {"url":"https://cdn/id","language":"ID","vcodec":"none","ext":"m4a","abr":192,
+               "http_headers":{"User-Agent":"Dub client"},"cookies":"dub=only"},
+              {"url":"https://cdn/en","language":"en","vcodec":"none","ext":"m4a","abr":96,
+               "language_preference":10,"cookies":"en=only"},
+              {"url":"https://cdn/fr","language":"fr","vcodec":"none","ext":"m4a","has_drm":true},
+              {"url":"https://cdn/unknown","language":null,"vcodec":"none","ext":"m4a"}
+            ]}
+        """))
+        val info = YtdlpMediaInfo(
+            sourceUrl = "https://youtu.be/example", platformLabel = "YouTube", title = "Example",
+            uploader = null, durationSec = null, isPlaylist = false, playlistCount = 0,
+            hasSubtitles = false, options = emptyList(), previewQualities = preview.qualities,
+            previewAudioTracks = preview.audioTracks, previewHeaders = preview.headers,
+        )
+        val slide = buildYtdlpPreviewPayload(info)!!.slides.single()
+        assertEquals(listOf("en", "id"), slide.audioTracks.map { it.language })
+        assertEquals("https://cdn/en", slide.qualities.first().audioUrl)
+        assertEquals(null, slide.qualities.last().audioUrl)
+        val dub = slide.audioTracks.last()
+        assertEquals("https://cdn/id", dub.url)
+        assertEquals(setOf("Dub client", "dub=only"), dub.headers.map { it.value }.toSet())
+        assertTrue(slide.headers.isEmpty())
+        assertEquals(dub, slide.resolveAudioTrack("id"))
+        val renewed = dub.copy(url = "https://cdn/renewed", headers = emptyList())
+        val fresh = slide.copy(audioTracks = listOf(renewed, slide.audioTracks.first()))
+        assertEquals(renewed, fresh.resolveAudioTrack("id"))
+        assertEquals(renewed, fresh.resolveAudioTrack("missing"))
+        assertEquals(null, fresh.resolveAudioTrack(null))
+        assertEquals(null, slide.copy(audioTracks = listOf(dub)).resolveAudioTrack("id"))
+    }
 
     @Test
     fun preservesTikTokStreamCookieAndRefererForTrustedHttpsCdn() {

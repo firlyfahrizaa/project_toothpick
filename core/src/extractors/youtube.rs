@@ -628,10 +628,9 @@ pub fn parse_innertube_player(
         .and_then(Value::as_str)
         .map(ToString::to_string);
 
-    // Estimate best audio stream size (bytes) and capture best playable audio URL for DASH preview
+    // Keep one playable encoding per language, not one per bitrate/codec.
     let mut best_audio_bytes: u64 = 0;
-    let mut best_audio_url: Option<String> = None;
-    let mut best_audio_score: u64 = 0;
+    let mut audio_picks: BTreeMap<String, ((i8, u64), &str)> = BTreeMap::new();
     if let Some(arr) = root.pointer("/streamingData/adaptiveFormats").and_then(Value::as_array) {
         for f in arr {
             let mime = f.get("mimeType").and_then(Value::as_str).unwrap_or("");
@@ -642,13 +641,43 @@ pub fn parse_innertube_player(
             if sz > best_audio_bytes {
                 best_audio_bytes = sz;
             }
-            if let Some(aurl) = f.get("url").and_then(Value::as_str).filter(|u| u.starts_with("http")) {
+            if let Some(aurl) = f
+                .get("url")
+                .and_then(Value::as_str)
+                .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+            {
+                let track = &f["audioTrack"];
+                let mut language = track["id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .split('.')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .replace('_', "-")
+                    .to_ascii_lowercase();
+                let name = track["displayName"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let preference = if name.contains("descriptive") {
+                    if !language.is_empty() {
+                        language.push_str("-desc");
+                    }
+                    -10
+                } else if name.contains("original") {
+                    10
+                } else if track["audioIsDefault"].as_bool() == Some(true) {
+                    5
+                } else {
+                    0
+                };
                 let mp4_bonus = if mime.contains("audio/mp4") { 10_000_000 } else { 0 };
                 let bitrate = f.get("bitrate").and_then(Value::as_u64).unwrap_or(0);
-                let score = mp4_bonus + bitrate;
-                if score >= best_audio_score {
-                    best_audio_score = score;
-                    best_audio_url = Some(aurl.to_string());
+                let score = (preference, bitrate.saturating_add(mp4_bonus));
+                let pick = audio_picks.entry(language).or_insert((score, aurl));
+                if score > pick.0 {
+                    *pick = (score, aurl);
                 }
             }
         }
@@ -656,6 +685,10 @@ pub fn parse_innertube_player(
     if best_audio_bytes == 0 && duration_sec > 0 {
         best_audio_bytes = (128_000 * duration_sec) / 8;
     }
+
+    let mut tracks: Vec<_> = audio_picks.into_iter().collect();
+    tracks.sort_by_key(|(_, (score, _))| std::cmp::Reverse(*score));
+    let best_audio_url = tracks.first().map(|(_, (_, url))| *url);
 
     // Map (resolution_bucket, fps_tier) -> (estimated_total_bytes, best_preview_url, is_muxed, preview_score)
     let mut bucket_info: BTreeMap<(u32, u32), (u64, Option<String>, bool, u64)> = BTreeMap::new();
@@ -776,10 +809,10 @@ pub fn parse_innertube_player(
                 value: purl,
             });
             if !is_muxed {
-                if let Some(ref aurl) = best_audio_url {
+                if let Some(aurl) = best_audio_url {
                     item_headers.push(HttpHeader {
                         name: "X-Preview-Audio-Url".to_string(),
-                        value: aurl.clone(),
+                        value: aurl.to_owned(),
                     });
                 }
             }
@@ -799,6 +832,18 @@ pub fn parse_innertube_player(
         });
     }
 
+    // Internal UniFFI metadata, shared by all qualities. Don't duplicate signed URLs per item.
+    let languages: Vec<_> = tracks
+        .iter()
+        .filter(|(lang, _)| !lang.is_empty() && lang != "und")
+        .map(|(lang, (_, url))| json!({ "language": lang, "url": url }))
+        .collect();
+    if languages.len() > 1 {
+        items[0].headers.push(HttpHeader {
+            name: "X-Preview-Audio-Tracks".to_owned(),
+            value: Value::Array(languages).to_string(),
+        });
+    }
     Ok(ExtractedMedia {
         platform: Platform::YouTube,
         source_url: source_url.to_string(),
@@ -851,6 +896,33 @@ fn fallback_stub(url: &str) -> ExtractedMedia {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_shares_ranked_audio_languages_across_qualities() {
+        let player = json!({
+            "playabilityStatus": {"status":"OK"},
+            "streamingData": {
+                "adaptiveFormats": [
+                    {"mimeType":"video/mp4", "height":720, "url":"https://cdn/video"},
+                    {"mimeType":"audio/mp4", "audioTrack":{"id":"pt-BR.1"}, "url":"https://cdn/low", "bitrate":64000},
+                    {"mimeType":"audio/mp4", "audioTrack":{"id":"pt-BR.1"}, "url":"https://cdn/high", "bitrate":192000},
+                    {"mimeType":"audio/mp4", "audioTrack":{"id":"en.4", "audioIsDefault":true}, "url":"https://cdn/en", "bitrate":96000},
+                    {"mimeType":"audio/mp4", "audioTrack":{"id":"fr.2"}, "signatureCipher":"unavailable"}
+                ],
+                "formats": [{"mimeType":"video/mp4", "height":360, "url":"https://cdn/muxed"}]
+            }
+        });
+        let media = parse_innertube_player("https://youtu.be/example", "example", &player.to_string()).unwrap();
+        let headers = &media.items[0].headers;
+        let meta = headers.iter().find(|h| h.name == "X-Preview-Audio-Tracks").unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&meta.value).unwrap(), json!([
+            {"language":"en", "url":"https://cdn/en"},
+            {"language":"pt-br", "url":"https://cdn/high"}
+        ]));
+        assert!(headers.iter().any(|h| h.name == "X-Preview-Audio-Url" && h.value == "https://cdn/en"));
+        assert!(media.items[1].headers.iter().all(|h| !h.name.starts_with("X-Preview-Audio")));
+        assert!(crate::downloader::to_header_map(headers).is_empty());
+    }
 
     #[test]
     fn detects_community_post_urls() {

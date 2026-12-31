@@ -14,6 +14,7 @@ const val INTERNAL_HEADER_YTDLP_ITEM = "X-Ytdlp-Playlist-Item"
 const val INTERNAL_HEADER_YTDLP_SOURCE = "X-Ytdlp-Source-Url"
 const val INTERNAL_HEADER_PREVIEW_URL = "X-Preview-Url"
 const val INTERNAL_HEADER_PREVIEW_AUDIO_URL = "X-Preview-Audio-Url"
+private const val PREVIEW_AUDIO_TRACKS = "X-Preview-Audio-Tracks"
 
 private val INTERNAL_HEADER_NAMES = setOf(
     INTERNAL_HEADER_THUMB_URL.lowercase(),
@@ -22,7 +23,31 @@ private val INTERNAL_HEADER_NAMES = setOf(
     INTERNAL_HEADER_YTDLP_SOURCE.lowercase(),
     INTERNAL_HEADER_PREVIEW_URL.lowercase(),
     INTERNAL_HEADER_PREVIEW_AUDIO_URL.lowercase(),
+    PREVIEW_AUDIO_TRACKS.lowercase(),
 )
+
+data class PreviewStreams(
+    val qualities: List<YtdlpPreviewStream>,
+    val headers: List<HttpHeader>,
+    val audioTracks: List<PreviewAudioTrack>,
+)
+
+private fun JSONObject.audioLanguage(): String =
+    optString("language").trim().lowercase().replace('_', '-')
+        .takeUnless { it == "null" || it == "und" }.orEmpty()
+
+internal fun nativePreviewAudioTracks(headers: List<HttpHeader>): List<PreviewAudioTrack> {
+    val raw = headers.firstOrNull { it.name.equals(PREVIEW_AUDIO_TRACKS, true) }?.value ?: return emptyList()
+    val entries = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+    val agent = headers.filter { it.name.equals("User-Agent", true) }
+    return (0 until entries.length()).mapNotNull { i ->
+        val entry = entries.optJSONObject(i) ?: return@mapNotNull null
+        val language = entry.audioLanguage()
+        val url = entry.optString("url")
+        if (language.isBlank() || !(url.startsWith("https://") || url.startsWith("http://"))) return@mapNotNull null
+        PreviewAudioTrack(language, url, agent)
+    }.distinctBy { it.language }.distinctBy { it.url }
+}
 
 private val SAFE_PUBLIC_HEADER_NAMES = setOf(
     "user-agent",
@@ -217,16 +242,15 @@ internal object YtdlpCarouselParser {
      * from a yt-dlp JSON dump so in-app preview works WITH sound and live quality switching across
      * Instagram Reels, Facebook Reels, YouTube, TikTok, X/Twitter, Threads, Reddit, and any other site.
      */
-    fun extractPreviewStreams(obj: JSONObject): Pair<List<YtdlpPreviewStream>, List<HttpHeader>> {
+    fun extractPreviewStreams(obj: JSONObject): PreviewStreams {
         val rootHeaders = streamHeadersOf(obj, fallback = emptyList())
         val sharedHeaders = rootHeaders.filterNot { it.name.equals("Cookie", true) }
         fun headersFor(url: String) = if (url == obj.optString("url")) rootHeaders else sharedHeaders
         val formats = obj.optJSONArray("formats")
 
-        // 1. Find best audio-only stream for pairing with DASH video-only streams
-        var bestAudioUrl: String? = null
-        var bestAudioHeaders = emptyList<HttpHeader>()
-        var bestAudioScore = -1.0
+        // Keep the best encoding per language, including one unlabelled fallback for DASH.
+        data class AudioPick(val track: PreviewAudioTrack, val preference: Int, val score: Double)
+        val audioPicks = mutableMapOf<String, AudioPick>()
         if (formats != null) {
             for (i in 0 until formats.length()) {
                 val f = formats.optJSONObject(i) ?: continue
@@ -237,8 +261,9 @@ internal object YtdlpCarouselParser {
                 val ext = f.optString("ext", "").trim().lowercase()
                 if (ext in IMAGE_EXTS) continue
                 val isAudioOnly = vcodec == "none" && acodec != "none" && (acodec.isNotEmpty() || ext in AUDIO_EXTS)
-                if (!isAudioOnly) continue
+                if (!isAudioOnly || f.optBoolean("has_drm")) continue
                 val protocol = f.optString("protocol", "").trim().lowercase()
+                if ("dash" in protocol && f.has("fragments") && ".mpd" !in fUrl.lowercase()) continue
                 val isDirect = "m3u8" !in protocol && ".m3u8" !in fUrl.lowercase() && ".mpd" !in fUrl.lowercase()
                 val directBonus = if (isDirect) 1_000_000.0 else 0.0
                 val mp4Bonus = if (ext == "m4a" || ext == "mp4") 100_000.0 else 0.0
@@ -246,13 +271,28 @@ internal object YtdlpCarouselParser {
                     ?: f.optDouble("tbr", 0.0).takeIf { !it.isNaN() && it > 0.0 }
                     ?: 0.0
                 val score = directBonus + mp4Bonus + abr
-                if (score > bestAudioScore) {
-                    bestAudioScore = score
-                    bestAudioUrl = fUrl
-                    bestAudioHeaders = streamHeadersOf(f, fallback = headersFor(fUrl))
+                val language = f.audioLanguage()
+                val note = f.optString("format_note").lowercase()
+                val preference = when {
+                    language.endsWith("-desc") -> -10
+                    "original" in note -> 10
+                    "(default)" in note -> 5
+                    else -> f.optInt("language_preference", -1)
+                }
+                val previous = audioPicks[language]
+                if (previous == null || score > previous.score) {
+                    val track = PreviewAudioTrack(language, fUrl, streamHeadersOf(f, fallback = headersFor(fUrl)))
+                    audioPicks[language] = AudioPick(track, maxOf(preference, previous?.preference ?: preference), score)
+                } else if (preference > previous.preference) {
+                    audioPicks[language] = previous.copy(preference = preference)
                 }
             }
         }
+        val rankedAudio = audioPicks.values
+            .sortedWith(compareByDescending<AudioPick> { it.preference }.thenByDescending { it.score })
+            .map { it.track }
+        val bestAudioUrl = rankedAudio.firstOrNull()?.url
+        val bestAudioHeaders = rankedAudio.firstOrNull()?.headers.orEmpty()
 
         // 2. Collect best playable stream per (resolution_bucket, fps_tier)
         data class BucketPick(
@@ -377,7 +417,7 @@ internal object YtdlpCarouselParser {
         } else {
             listOfNotNull(fallbackUnlabeled?.stream)
         }
-        return result to sharedHeaders
+        return PreviewStreams(result, sharedHeaders, rankedAudio.filter { it.language.isNotBlank() }.distinctBy { it.url })
     }
 
     private fun streamHeadersOf(obj: JSONObject, fallback: List<HttpHeader>): List<HttpHeader> {

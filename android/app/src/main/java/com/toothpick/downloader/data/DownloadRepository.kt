@@ -19,6 +19,7 @@ import com.toothpick.downloader.hybrid.assetPreviewUrl
 import com.toothpick.downloader.hybrid.assetYtdlpSlideTarget
 import com.toothpick.downloader.hybrid.isCarouselItems
 import com.toothpick.downloader.hybrid.isInternalAssetHeader
+import com.toothpick.downloader.hybrid.nativePreviewAudioTracks
 import com.toothpick.downloader.service.DownloadForegroundService
 import com.toothpick.downloader.storage.MediaStoreExporter
 import com.toothpick.downloader.ui.SniffedDownloadSelection
@@ -644,6 +645,7 @@ class DownloadRepository(private val appContext: Context) {
             previewVideoUrl = defaultPreview?.videoUrl,
             previewAudioUrl = defaultPreview?.audioUrl,
             previewQualities = previewStreams,
+            previewAudioTracks = nativePreviewAudioTracks(media.items.firstOrNull()?.headers.orEmpty()),
         )
     }
 

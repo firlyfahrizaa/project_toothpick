@@ -69,6 +69,12 @@ data class YtdlpProgress(
     val exactTotalBytes: Long = 0L,
 )
 
+data class PreviewAudioTrack(
+    val language: String,
+    val url: String,
+    val headers: List<HttpHeader>,
+)
+
 data class YtdlpPreviewStream(
     val label: String,
     val videoUrl: String,
@@ -96,6 +102,7 @@ data class YtdlpMediaInfo(
     val previewQualities: List<YtdlpPreviewStream> = emptyList(),
     val previewHeaders: List<HttpHeader> = emptyList(),
     val nativeMedia: ExtractedMedia? = null,
+    val previewAudioTracks: List<PreviewAudioTrack> = emptyList(),
 )
 
 data class YtdlpDownloadRequest(
@@ -704,7 +711,7 @@ class YtdlpEngine(private val appContext: Context, private val appScope: Corouti
         )
 
         val nativeMedia = YtdlpCarouselParser.tryParseSocialCarouselOrPhoto(url, obj)
-        val (previewStreams, previewHeaders) = YtdlpCarouselParser.extractPreviewStreams(obj)
+        val (previewStreams, previewHeaders, audioTracks) = YtdlpCarouselParser.extractPreviewStreams(obj)
         val preferredStream = previewStreams.firstOrNull { it.height in 480..1080 }
             ?: previewStreams.firstOrNull()
         val effectivePreviewUrl = preferredStream?.videoUrl ?: bestPreviewUrl
@@ -729,6 +736,7 @@ class YtdlpEngine(private val appContext: Context, private val appScope: Corouti
             previewAudioUrl = effectivePreviewAudioUrl,
             previewQualities = previewStreams,
             previewHeaders = previewHeaders,
+            previewAudioTracks = audioTracks,
             nativeMedia = nativeMedia,
         )
     }

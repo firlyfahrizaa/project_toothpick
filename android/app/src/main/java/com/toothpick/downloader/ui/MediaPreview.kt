@@ -3,23 +3,29 @@ package com.toothpick.downloader.ui
 import android.graphics.BitmapFactory
 import android.util.LruCache
 import android.view.ViewGroup
+import android.widget.Toast
 import androidx.annotation.OptIn
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -31,6 +37,7 @@ import androidx.compose.material.icons.rounded.Audiotrack
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.HighQuality
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.VideoLibrary
@@ -67,6 +74,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
@@ -75,10 +83,12 @@ import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.FilteringMediaSource
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import com.toothpick.downloader.hybrid.PreviewAudioTrack
 import com.toothpick.downloader.hybrid.YtdlpMediaInfo
 import com.toothpick.downloader.hybrid.assetPreviewAudioUrl
 import com.toothpick.downloader.hybrid.assetPreviewUrl
@@ -95,6 +105,7 @@ import uniffi.toothpick_core.MediaAsset
 import uniffi.toothpick_core.MediaCategory
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 enum class PreviewMediaType { PHOTO, VIDEO, AUDIO }
@@ -116,6 +127,7 @@ data class PreviewSlide(
     val headers: List<HttpHeader> = emptyList(),
     val qualities: List<PreviewQualityOption> = emptyList(),
     val initialQualityIndex: Int = 0,
+    val audioTracks: List<PreviewAudioTrack> = emptyList(),
 )
 
 data class PreviewPayload(
@@ -249,6 +261,7 @@ fun buildYtdlpPreviewPayload(info: YtdlpMediaInfo): PreviewPayload? {
                     headers = sanitizePreviewHeaders(streamHeaders),
                     qualities = qualityOptions,
                     initialQualityIndex = defaultIdx,
+                    audioTracks = info.previewAudioTracks,
                 ),
             ),
         )
@@ -261,6 +274,7 @@ fun buildYtdlpPreviewPayload(info: YtdlpMediaInfo): PreviewPayload? {
             audioUrl = info.previewAudioUrl,
             thumbnailUrl = info.thumbnailUrl,
             headers = streamHeaders,
+            audioTracks = info.previewAudioTracks,
         )
         !info.thumbnailUrl.isNullOrBlank() -> PreviewSlide(
             title = info.title,
@@ -407,7 +421,7 @@ internal fun buildPlaybackHeaders(
 private const val PREVIEW_USER_AGENT =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
 
-private val previewBitmapCache = LruCache<String, ImageBitmap>(32)
+private val previewBitmapCache by lazy { LruCache<String, ImageBitmap>(32) }
 
 @Composable
 private fun rememberRemoteBitmap(url: String?, headers: List<HttpHeader>): Pair<ImageBitmap?, Boolean> {
@@ -588,6 +602,61 @@ fun MediaPreviewBanner(
     }
 }
 
+internal fun audioLanguageName(tag: String, locale: Locale): String {
+    val language = tag.removeSuffix("-desc")
+    val name = Locale.forLanguageTag(language).getDisplayName(locale).ifBlank { language }
+    return if (tag.endsWith("-desc")) "$name (Audio description)" else name
+}
+
+// Signed URLs and track ordering change on refresh. Resolve the language against the new slide.
+internal fun PreviewSlide.resolveAudioTrack(language: String?): PreviewAudioTrack? {
+    if (audioTracks.size < 2 || language == null) return null
+    return audioTracks.firstOrNull { it.language == language } ?: audioTracks.first()
+}
+
+@Composable
+private fun PreviewAudioMenu(
+    tracks: List<PreviewAudioTrack>,
+    selected: PreviewAudioTrack?,
+    onSelect: (String) -> Unit,
+) {
+    var expanded by remember(tracks) { mutableStateOf(false) }
+    val locale = Locale.getDefault()
+    val options = remember(tracks, locale) {
+        tracks.map { it.language to audioLanguageName(it.language, locale) }.sortedBy { it.second }
+    }
+    val current = selected?.let { audioLanguageName(it.language, locale) } ?: "Default"
+    Box {
+        IconButton(onClick = { expanded = true }) {
+            Icon(Icons.Rounded.Language, contentDescription = "Switch audio track: $current", tint = Color.White)
+        }
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            modifier = Modifier.heightIn(max = 360.dp),
+        ) {
+            Text(
+                "Audio track",
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                style = MaterialTheme.typography.labelLarge,
+            )
+            options.forEach { (language, name) ->
+                val checked = language == selected?.language
+                DropdownMenuItem(
+                    text = { Text(name, fontWeight = if (checked) FontWeight.SemiBold else FontWeight.Normal) },
+                    trailingIcon = {
+                        if (checked) Icon(Icons.Rounded.Check, contentDescription = "Selected")
+                    },
+                    onClick = {
+                        expanded = false
+                        onSelect(language)
+                    },
+                )
+            }
+        }
+    }
+}
+
 @Composable
 fun MediaPreviewDialog(
     payload: PreviewPayload,
@@ -617,6 +686,10 @@ fun MediaPreviewDialog(
     val activeQualities = currentSlide?.qualities.orEmpty()
     val safeQualityIdx = selectedQualityIdx.coerceIn(0, (activeQualities.size - 1).coerceAtLeast(0))
     val activeQuality = activeQualities.getOrNull(safeQualityIdx)
+    val tracks = currentSlide?.audioTracks.orEmpty()
+    var selectedLanguage by remember(payload, safeIndex) { mutableStateOf(tracks.firstOrNull()?.language) }
+    val activeAudio = currentSlide?.resolveAudioTrack(selectedLanguage)
+    val context = LocalContext.current
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -659,6 +732,13 @@ fun MediaPreviewDialog(
                         }
                     }
 
+                    if (currentSlide?.type == PreviewMediaType.VIDEO && tracks.size > 1) {
+                        PreviewAudioMenu(tracks, activeAudio) { language ->
+                            selectedLanguage = language
+                            failedQualityIndices = emptySet()
+                        }
+                    }
+
                     // Live quality switcher pill while playing video
                     if (currentSlide?.type == PreviewMediaType.VIDEO && activeQualities.size > 1 && activeQuality != null) {
                         Box {
@@ -680,6 +760,8 @@ fun MediaPreviewDialog(
                                     )
                                     Text(
                                         text = activeQuality.label,
+                                        modifier = Modifier.widthIn(max = 96.dp),
+                                        overflow = TextOverflow.Ellipsis,
                                         color = Color.White,
                                         style = MaterialTheme.typography.labelMedium,
                                         fontWeight = FontWeight.Medium,
@@ -741,12 +823,12 @@ fun MediaPreviewDialog(
                     }
                 }
 
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .padding(bottom = if (hasFooter) 8.dp else 28.dp),
-                    contentAlignment = Alignment.Center,
+                PreviewBody(
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    slide = currentSlide,
+                    index = safeIndex,
+                    count = payload.slides.size,
+                    onNavigate = { index = it },
                 ) {
                     if (currentSlide == null) {
                         Text("Preview unavailable", color = Color.White.copy(alpha = 0.7f))
@@ -755,13 +837,22 @@ fun MediaPreviewDialog(
                             when (currentSlide.type) {
                                 PreviewMediaType.VIDEO -> {
                                     val playVideoUrl = activeQuality?.videoUrl ?: currentSlide.mediaUrl
-                                    val playAudioUrl = if (activeQuality == null) currentSlide.audioUrl else activeQuality.audioUrl
+                                    val defaultAudio = if (activeQuality == null) currentSlide.audioUrl else activeQuality.audioUrl
                                     SmoothMediaPlayer(
                                         mediaUrl = playVideoUrl,
-                                        audioUrl = playAudioUrl,
+                                        audioUrl = activeAudio?.url ?: defaultAudio,
+                                        replaceEmbeddedAudio = activeAudio != null && defaultAudio == null,
                                         headers = currentSlide.headers,
                                         qualityHeaders = activeQuality?.headers.orEmpty(),
-                                        audioHeaders = activeQuality?.audioHeaders.orEmpty(),
+                                        audioHeaders = activeAudio?.headers ?: activeQuality?.audioHeaders.orEmpty(),
+                                        onAudioFailure = if (activeAudio == null) null else ({
+                                            val canFallBack = activeAudio.url != defaultAudio
+                                            if (canFallBack) {
+                                                selectedLanguage = tracks.firstOrNull { it.url == defaultAudio }?.language
+                                                Toast.makeText(context, "Audio unavailable. Using default audio.", Toast.LENGTH_SHORT).show()
+                                            }
+                                            canFallBack
+                                        }),
                                         onRefresh = {
                                             // A post-level refresh cannot reliably identify an individual carousel entry.
                                             if (refreshAttempted || refreshVideo == null ||
@@ -776,7 +867,13 @@ fun MediaPreviewDialog(
                                                     false
                                                 } else {
                                                     refreshedSlide = fresh
-                                                    selectedQualityIdx = fresh.initialQualityIndex
+                                                    selectedQualityIdx = fresh.qualities.indexOfFirst { it.label == activeQuality?.label }
+                                                        .takeIf { it >= 0 } ?: fresh.initialQualityIndex
+                                                    if (activeAudio != null && fresh.audioTracks.none { it.language == activeAudio.language }) {
+                                                        Toast.makeText(context, "Audio track no longer available. Using default audio.", Toast.LENGTH_SHORT).show()
+                                                    }
+                                                    selectedLanguage = fresh.resolveAudioTrack(selectedLanguage)?.language
+                                                        ?: fresh.audioTracks.firstOrNull()?.language
                                                     failedQualityIndices = emptySet()
                                                     true
                                                 }
@@ -824,9 +921,13 @@ fun MediaPreviewDialog(
                                             bitmap = bitmap,
                                             contentDescription = currentSlide.title,
                                             contentScale = ContentScale.Fit,
-                                            modifier = Modifier.fillMaxSize(),
+                                            modifier = if (hasFooter) {
+                                                Modifier.aspectRatio(bitmap.width.toFloat() / bitmap.height)
+                                            } else Modifier.fillMaxSize(),
                                         )
-                                        loading -> CircularProgressIndicator(color = Color.White)
+                                        loading -> Box(Modifier.aspectRatio(1f), contentAlignment = Alignment.Center) {
+                                            CircularProgressIndicator(color = Color.White)
+                                        }
                                         else -> Text("Preview unavailable", color = Color.White.copy(alpha = 0.7f))
                                     }
                                 }
@@ -834,47 +935,62 @@ fun MediaPreviewDialog(
                         }
                     }
                 }
+            }
+        }
+    }
+}
 
-                if (hasFooter) {
-                    val kindLabel = when (currentSlide?.type) {
-                        PreviewMediaType.VIDEO -> "Video"
-                        PreviewMediaType.AUDIO -> "Audio"
-                        PreviewMediaType.PHOTO -> "Photo"
-                        null -> "Item"
-                    }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        IconButton(
-                            onClick = { if (safeIndex > 0) index = safeIndex - 1 },
-                            enabled = safeIndex > 0,
-                        ) {
-                            Icon(
-                                Icons.AutoMirrored.Rounded.ArrowBack,
-                                contentDescription = "Previous",
-                                tint = if (safeIndex > 0) Color.White else Color.Gray,
-                            )
-                        }
-                        Text(
-                            text = "$kindLabel ${safeIndex + 1} of ${payload.slides.size}",
-                            color = Color.White,
-                            style = MaterialTheme.typography.labelLarge,
-                        )
-                        IconButton(
-                            onClick = { if (safeIndex < payload.slides.lastIndex) index = safeIndex + 1 },
-                            enabled = safeIndex < payload.slides.lastIndex,
-                        ) {
-                            Icon(
-                                Icons.AutoMirrored.Rounded.ArrowForward,
-                                contentDescription = "Next",
-                                tint = if (safeIndex < payload.slides.lastIndex) Color.White else Color.Gray,
-                            )
-                        }
-                    }
+@Composable
+private fun PreviewBody(
+    modifier: Modifier,
+    slide: PreviewSlide?,
+    index: Int,
+    count: Int,
+    onNavigate: (Int) -> Unit,
+    content: @Composable BoxScope.() -> Unit,
+) {
+    if (count <= 1) {
+        Box(modifier.padding(bottom = 28.dp), contentAlignment = Alignment.Center, content = content)
+        return
+    }
+    // Measure navigation first. A fitted photo and its arrows stay together in the safe viewport;
+    // tall photos shrink to leave room for controls, while players still fill the available space.
+    BoxWithConstraints(modifier) {
+        val bottomGap = (maxHeight * 0.05f).coerceAtMost(40.dp)
+        Column(
+            modifier = Modifier.fillMaxSize().padding(bottom = bottomGap),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Box(
+                modifier = Modifier.weight(1f, fill = slide?.type != PreviewMediaType.PHOTO).fillMaxWidth(),
+                contentAlignment = Alignment.Center,
+                content = content,
+            )
+            val kind = when (slide?.type) {
+                PreviewMediaType.VIDEO -> "Video"
+                PreviewMediaType.AUDIO -> "Audio"
+                PreviewMediaType.PHOTO -> "Photo"
+                null -> "Item"
+            }
+            Row(
+                modifier = Modifier.widthIn(max = 360.dp).fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(onClick = { onNavigate(index - 1) }, enabled = index > 0) {
+                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Previous", tint = if (index > 0) Color.White else Color.Gray)
+                }
+                Text(
+                    text = "$kind ${index + 1} of $count",
+                    modifier = Modifier.weight(1f, fill = false),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    color = Color.White,
+                    style = MaterialTheme.typography.labelLarge,
+                )
+                IconButton(onClick = { onNavigate(index + 1) }, enabled = index + 1 < count) {
+                    Icon(Icons.AutoMirrored.Rounded.ArrowForward, "Next", tint = if (index + 1 < count) Color.White else Color.Gray)
                 }
             }
         }
@@ -918,6 +1034,8 @@ private fun SmoothMediaPlayer(
     artworkUrl: String?,
     onStreamErrorFallback: (() -> Boolean)?,
     audioHeaders: List<HttpHeader> = emptyList(),
+    replaceEmbeddedAudio: Boolean = false,
+    onAudioFailure: (() -> Boolean)? = null,
     onRefresh: (suspend () -> Boolean)? = null,
     modifier: Modifier = Modifier,
 ) {
@@ -948,7 +1066,7 @@ private fun SmoothMediaPlayer(
     val effectiveAudioUrl = if (dropPairedAudio) null else audioUrl
 
     // Seamlessly switch stream (and quality!) while preserving exact playback position & play/pause state
-    LaunchedEffect(exoPlayer, mediaSourceFactory, audioFactory, mediaUrl, effectiveAudioUrl, retryToken) {
+    LaunchedEffect(exoPlayer, mediaSourceFactory, audioFactory, mediaUrl, effectiveAudioUrl, replaceEmbeddedAudio, retryToken) {
         errorText = null
         isBuffering = true
         val hadMedia = exoPlayer.mediaItemCount > 0
@@ -958,7 +1076,15 @@ private fun SmoothMediaPlayer(
         val source: MediaSource = if (!effectiveAudioUrl.isNullOrBlank() && audioFactory != null) {
             val videoSource = mediaSourceFactory.createMediaSource(MediaItem.fromUri(mediaUrl))
             val audioSource = audioFactory.createMediaSource(MediaItem.fromUri(effectiveAudioUrl))
-            MergingMediaSource(videoSource, audioSource)
+            if (replaceEmbeddedAudio) {
+                // Muxed qualities already contain sound. Never let it override the selected dub.
+                MergingMediaSource(
+                    FilteringMediaSource(videoSource, C.TRACK_TYPE_VIDEO),
+                    FilteringMediaSource(audioSource, C.TRACK_TYPE_AUDIO),
+                )
+            } else {
+                MergingMediaSource(videoSource, audioSource)
+            }
         } else {
             mediaSourceFactory.createMediaSource(MediaItem.fromUri(mediaUrl))
         }
@@ -995,7 +1121,12 @@ private fun SmoothMediaPlayer(
         }
         failure = null
         if (status != 429 && !effectiveAudioUrl.isNullOrBlank() && (http == null || http.dataSpec.uri.toString() == effectiveAudioUrl)) {
-            dropPairedAudio = true
+            if (onAudioFailure == null) {
+                dropPairedAudio = true
+            } else if (!onAudioFailure()) {
+                isBuffering = false
+                errorText = "Audio unavailable. Try another audio track or quality."
+            }
         } else if (status == 429 || onStreamErrorFallback?.invoke() != true) {
             isBuffering = false
             errorText = when (status) {

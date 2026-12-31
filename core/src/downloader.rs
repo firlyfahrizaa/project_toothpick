@@ -19,6 +19,10 @@ use crate::model::{EngineError, HttpHeader, MediaCategory, ProbeResult, SegmentS
 pub fn to_header_map(headers: &[HttpHeader]) -> HeaderMap {
     let mut map = HeaderMap::new();
     for h in headers {
+        // Preview metadata carries signed CDN URLs and must never be sent as HTTP headers.
+        if h.name.to_ascii_lowercase().starts_with("x-preview-") {
+            continue;
+        }
         if let (Ok(name), Ok(val)) = (
             HeaderName::from_bytes(h.name.as_bytes()),
             HeaderValue::from_str(&h.value),
