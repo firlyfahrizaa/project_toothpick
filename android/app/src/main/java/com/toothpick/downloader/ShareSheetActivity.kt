@@ -74,6 +74,11 @@ import uniffi.toothpick_core.MediaCategory
 
 class ShareSheetActivity : ComponentActivity() {
 
+    override fun onStart() {
+        super.onStart()
+        (application as ToothpickApp).repository.ytdlpEngine.refreshBinaryIfOutdated()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()

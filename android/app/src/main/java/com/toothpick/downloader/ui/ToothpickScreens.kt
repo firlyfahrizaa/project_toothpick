@@ -1714,7 +1714,7 @@ private fun SettingsScreen(repository: DownloadRepository) {
     val ytState by repository.ytdlpState.collectAsState()
     val savedAccounts by repository.savedAccounts.collectAsState()
     val selectedByPlatform by repository.selectedAccountByPlatform.collectAsState()
-    var channel by rememberSaveable { mutableStateOf(YtdlpChannel.STABLE) }
+    var channel by rememberSaveable(ytState.channel) { mutableStateOf(ytState.channel) }
     var activeLoginPlatform by remember { mutableStateOf<LoginPlatform?>(null) }
     var checkingUpdate by remember { mutableStateOf(false) }
     var releaseInfo by remember { mutableStateOf<ReleaseInfo?>(null) }
@@ -1755,18 +1755,24 @@ private fun SettingsScreen(repository: DownloadRepository) {
                     )
                     Text(
                         text = ytState.lastMessage
-                            ?: if (ytState.initialized) "Ready (${ytState.version ?: "bundled"})" else "Not initialized yet (loads on demand for YouTube & 1000+ sites)",
+                            ?: if (ytState.initialized) "Ready (${ytState.version ?: "bundled"})" else "Preparing engine...",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = "Auto-update on launch: ${if (ytState.channel == YtdlpChannel.STABLE) "Stable" else "Nightly"}",
+                        style = MaterialTheme.typography.bodySmall,
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilterChip(
                             selected = channel == YtdlpChannel.STABLE,
+                            enabled = !ytState.busy,
                             onClick = { channel = YtdlpChannel.STABLE },
                             label = { Text("Stable") },
                         )
                         FilterChip(
                             selected = channel == YtdlpChannel.NIGHTLY,
+                            enabled = !ytState.busy,
                             onClick = { channel = YtdlpChannel.NIGHTLY },
                             label = { Text("Nightly") },
                         )
@@ -1792,7 +1798,7 @@ private fun SettingsScreen(repository: DownloadRepository) {
                                 )
                                 Spacer(Modifier.width(8.dp))
                             }
-                            Text("Update yt-dlp")
+                            Text("Update yt-dlp now")
                         }
                     }
                 }

@@ -115,7 +115,7 @@ class DownloadRepository(private val appContext: Context) {
         ),
     )
 
-    val ytdlpEngine = YtdlpEngine(appContext)
+    val ytdlpEngine = YtdlpEngine(appContext, scope)
     val ytdlpState: StateFlow<YtdlpPluginState> = ytdlpEngine.state
     val cookieJar = CookieJarManager(appContext)
     val savedCookiePlatforms: StateFlow<Set<String>> = cookieJar.savedPlatforms

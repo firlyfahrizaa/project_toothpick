@@ -7,18 +7,26 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
+import android.os.SystemClock
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
+import com.yausername.youtubedl_android.YoutubeDLException
 import com.yausername.youtubedl_android.YoutubeDLRequest
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.util.concurrent.ConcurrentHashMap
 import org.json.JSONObject
 import uniffi.toothpick_core.ExtractedMedia
@@ -29,7 +37,10 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
 
-enum class YtdlpChannel { STABLE, NIGHTLY }
+// Shared text and metadata must never be interpreted as command options.
+internal fun validYtdlpUrl(value: String): Boolean =
+    (value.startsWith("https://", true) || value.startsWith("http://", true)) &&
+        value.none { it.isISOControl() } && value.toHttpUrlOrNull() != null
 
 data class YtdlpPluginState(
     val initialized: Boolean = false,
@@ -101,29 +112,25 @@ data class YtdlpDownloadRequest(
     val stripAudio: Boolean = false,
 )
 
-class YtdlpEngine(private val appContext: Context) {
+class YtdlpEngine(private val appContext: Context, private val appScope: CoroutineScope) {
 
     private val processes = ConcurrentHashMap<String, Process>()
     private val initMutex = Mutex()
     private val updateMutex = Mutex()
+    private val prefs by lazy { appContext.getSharedPreferences("ytdlp_engine", Context.MODE_PRIVATE) }
+    private val updater by lazy {
+        val root = File(appContext.noBackupFilesDir, YoutubeDL.baseName)
+        YtdlpUpdater(File(File(root, YoutubeDL.ytdlpDirName), YoutubeDL.ytdlpBin))
+    }
+    private var automaticCheck: Job? = null
+    private var lastCheckMs: Long? = null
     private val _state = MutableStateFlow(YtdlpPluginState())
     val state: StateFlow<YtdlpPluginState> = _state.asStateFlow()
 
-    suspend fun refreshBinaryIfOutdated(force: Boolean = false) = withContext(Dispatchers.IO) {
-        updateMutex.withLock {
-            ensureInitialized().onFailure { return@withContext }
-            val marker = File(appContext.filesDir, "ytdlp_updated_2026_v1")
-            if (!force && marker.exists()) return@withContext
-            runCatching {
-                YoutubeDL.getInstance().updateYoutubeDL(appContext, YoutubeDL.UpdateChannel._STABLE)
-                val ver = YoutubeDL.getInstance().version(appContext)
-                marker.writeText(ver ?: "updated")
-                _state.value = _state.value.copy(
-                    version = ver,
-                    lastMessage = "Ready (${ver ?: "latest"})",
-                )
-            }
-        }
+    @Synchronized
+    fun refreshBinaryIfOutdated(): Job {
+        automaticCheck?.takeIf { it.isActive }?.let { return it }
+        return appScope.launch(Dispatchers.IO) { checkForUpdate(null) }.also { automaticCheck = it }
     }
 
     suspend fun ensureInitialized(): Result<Unit> = withContext(Dispatchers.IO) {
@@ -133,11 +140,14 @@ class YtdlpEngine(private val appContext: Context) {
             runCatching {
                 YoutubeDL.getInstance().init(appContext)
                 FFmpeg.getInstance().init(appContext)
-                val ver = YoutubeDL.getInstance().version(appContext)
+                val ver = prefs.getString("version", null) ?: YoutubeDL.getInstance().version(appContext)
+                val savedChannel = prefs.getString("channel", null)
+                val channel = YtdlpChannel.restore(savedChannel, ver)
                 _state.value = _state.value.copy(
                     initialized = true,
                     busy = false,
                     version = ver,
+                    channel = channel,
                     lastMessage = "Ready (${ver ?: "bundled"})",
                 )
             }.onFailure { err ->
@@ -150,34 +160,37 @@ class YtdlpEngine(private val appContext: Context) {
         }
     }
 
-    suspend fun updateYtdlp(channel: YtdlpChannel): Result<String> = withContext(Dispatchers.IO) {
+    suspend fun updateYtdlp(channel: YtdlpChannel): Result<String> = checkForUpdate(channel)
+
+    private suspend fun checkForUpdate(requested: YtdlpChannel?): Result<String> = withContext(Dispatchers.IO) {
         ensureInitialized().onFailure { return@withContext Result.failure(it) }
-        _state.value = _state.value.copy(busy = true, channel = channel, lastMessage = "Checking yt-dlp updates...")
-        runCatching {
-            val ytChannel = when (channel) {
-                YtdlpChannel.STABLE -> YoutubeDL.UpdateChannel._STABLE
-                YtdlpChannel.NIGHTLY -> YoutubeDL.UpdateChannel._NIGHTLY
+        updateMutex.withLock {
+            // Always check on cold start; coalesce quick foreground transitions and repeated 403s.
+            val now = SystemClock.elapsedRealtime()
+            if (requested == null && lastCheckMs?.let { now - it < 60_000L } == true) {
+                return@withContext Result.success(_state.value.lastMessage.orEmpty())
             }
-            val status = YoutubeDL.getInstance().updateYoutubeDL(appContext, ytChannel)
-            val ver = YoutubeDL.getInstance().version(appContext)
-            val msg = when (status) {
-                YoutubeDL.UpdateStatus.DONE -> "Updated yt-dlp to ${ver ?: "latest"}"
-                YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE -> "Already up to date (${ver ?: "latest"})"
-                null -> "Update check finished (${ver ?: "unknown"})"
+            val ready = _state.value
+            val channel = requested ?: ready.channel
+            _state.value = ready.copy(busy = true, lastMessage = "Checking yt-dlp updates...")
+            try {
+                val (ver, updated) = updater.update(channel) {
+                    _state.value = _state.value.copy(lastMessage = "Update ready. Waiting for active yt-dlp jobs...")
+                }
+                prefs.edit().putString("version", ver).putString("channel", channel.name).apply()
+                lastCheckMs = SystemClock.elapsedRealtime()
+                val msg = if (updated) "Updated yt-dlp to $ver" else "Already up to date ($ver)"
+                _state.value = ready.copy(version = ver, channel = channel, lastMessage = msg)
+                Result.success(msg)
+            } catch (err: CancellationException) {
+                _state.value = ready
+                throw err
+            } catch (err: Exception) {
+                _state.value = ready.copy(
+                    lastMessage = "Ready (${ready.version ?: "bundled"}). Update failed: ${formatEngineError(err)}",
+                )
+                Result.failure(err)
             }
-            _state.value = _state.value.copy(
-                busy = false,
-                version = ver,
-                channel = channel,
-                lastMessage = msg,
-            )
-            msg
-        }.onFailure { err ->
-            val detail = formatEngineError(err)
-            _state.value = _state.value.copy(
-                busy = false,
-                lastMessage = "Update failed: $detail",
-            )
         }
     }
 
@@ -194,8 +207,11 @@ class YtdlpEngine(private val appContext: Context) {
 
     suspend fun inspect(url: String, cookiesFile: File? = null, refreshPreview: Boolean = false): Result<YtdlpMediaInfo> =
         withContext(Dispatchers.IO) {
-            ensureInitialized().onFailure { return@withContext Result.failure(it) }
             val trimmed = url.trim()
+            if (!validYtdlpUrl(trimmed)) {
+                return@withContext Result.failure(IllegalArgumentException("Expected an HTTP(S) URL"))
+            }
+            ensureInitialized().onFailure { return@withContext Result.failure(it) }
             val validCookies = cookiesFile?.takeIf { it.exists() }
             val isYouTube = isYouTubeUrl(trimmed)
             val isExplicitPlaylist = trimmed.contains("/playlist", ignoreCase = true) ||
@@ -216,6 +232,7 @@ class YtdlpEngine(private val appContext: Context) {
             var lastError: Throwable? = null
 
             for (clientArg in clientCandidates) {
+                currentCoroutineContext().ensureActive()
                 val attempt = runCatching {
                     val req = YoutubeDLRequest(trimmed).apply {
                         addOption("--dump-single-json")
@@ -237,7 +254,7 @@ class YtdlpEngine(private val appContext: Context) {
                             addOption("--cookies", validCookies.absolutePath)
                         }
                     }
-                    val resp = YoutubeDL.getInstance().execute(req)
+                    val resp = updater.runWithBinary { YoutubeDL.getInstance().execute(req) }
                     parseDumpJson(trimmed, resp.out, clientArg)
                 }
                 attempt.onSuccess { info ->
@@ -256,8 +273,8 @@ class YtdlpEngine(private val appContext: Context) {
         }
 
     private fun isYouTubeUrl(url: String): Boolean {
-        val u = url.lowercase()
-        return "youtube.com" in u || "youtu.be" in u
+        val host = url.toHttpUrlOrNull()?.host ?: return false
+        return host == "youtube.com" || host.endsWith(".youtube.com") || host == "youtu.be"
     }
 
     suspend fun download(
@@ -265,6 +282,10 @@ class YtdlpEngine(private val appContext: Context) {
         outputDir: File,
         onProgress: (YtdlpProgress) -> Unit,
     ): Result<List<File>> = withContext(Dispatchers.IO) {
+        val url = request.url.trim()
+        if (!validYtdlpUrl(url)) {
+            return@withContext Result.failure(IllegalArgumentException("Expected an HTTP(S) URL"))
+        }
         ensureInitialized().onFailure { return@withContext Result.failure(it) }
         outputDir.mkdirs()
 
@@ -345,7 +366,7 @@ class YtdlpEngine(private val appContext: Context) {
             }
 
             fun buildRequest(useClientOverride: Boolean): YoutubeDLRequest =
-                YoutubeDLRequest(request.url.trim()).apply {
+                YoutubeDLRequest(url).apply {
                     addOption("-o", template)
                     addOption("--no-mtime")
                     addOption("--no-update")
@@ -401,32 +422,31 @@ class YtdlpEngine(private val appContext: Context) {
                     }
                 }
 
-            try {
-                // Default client (uses bundled QuickJS + latest yt-dlp) avoids android_vr 403s
+            suspend fun executeDownload(useClientOverride: Boolean) {
                 currentCoroutineContext().ensureActive()
-                YoutubeDL.getInstance().execute(buildRequest(useClientOverride = false), request.id) { progress, _, line ->
-                    emitProgress(progress, line)
+                updater.runWithBinary {
+                    YoutubeDL.getInstance().execute(buildRequest(useClientOverride), request.id) { progress, _, line ->
+                        emitProgress(progress, line)
+                    }
                 }
-            } catch (firstErr: Throwable) {
+            }
+
+            try {
+                executeDownload(useClientOverride = false)
+            } catch (firstErr: YoutubeDLException) {
                 val msg = firstErr.message.orEmpty()
                 val looks403OrFormat = msg.contains("403", ignoreCase = true) ||
                     msg.contains("Forbidden", ignoreCase = true) ||
                     msg.contains("Requested format is not available", ignoreCase = true)
                 currentCoroutineContext().ensureActive()
                 if (looks403OrFormat) {
-                    // Ensure yt-dlp binary is updated from bundled 2025.11.12 to latest, then retry
-                    refreshBinaryIfOutdated(force = true)
+                    // Never wait indefinitely for the network or another running download.
+                    withTimeoutOrNull(5_000L) { refreshBinaryIfOutdated().join() }
                     try {
-                        currentCoroutineContext().ensureActive()
-                        YoutubeDL.getInstance().execute(buildRequest(useClientOverride = false), request.id) { progress, _, line ->
-                            emitProgress(progress, line)
-                        }
-                    } catch (_: Throwable) {
+                        executeDownload(useClientOverride = false)
+                    } catch (_: YoutubeDLException) {
                         // Final fallback with explicit android_vr client
-                        currentCoroutineContext().ensureActive()
-                        YoutubeDL.getInstance().execute(buildRequest(useClientOverride = true), request.id) { progress, _, line ->
-                            emitProgress(progress, line)
-                        }
+                        executeDownload(useClientOverride = true)
                     }
                 } else {
                     throw firstErr

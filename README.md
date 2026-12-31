@@ -146,6 +146,7 @@ cd android
 ## Privacy & Security
 
 - **Anonymous link checks:** TikWM can receive a TikTok URL without its query or fragment. If first-party extraction fails, FxTwitter/VxTwitter can receive an X status ID and rxddit can receive a Reddit post path. These services can see the requesting IP address. Do not submit confidential links as anonymous lookups.
+- **Engine updates:** Opening the app or its share sheet initializes yt-dlp and FFmpeg in the background. Toothpick checks the official yt-dlp GitHub release on cold start and on return to the foreground, skipping repeat checks for one minute after success. The check sends no media URL or account cookies. Updates are verified against the release asset's size and SHA-256 digest and installed between jobs. Offline, the bundled or previously installed engine remains available. To change channels, select Stable (default) or Nightly in Settings and tap **Update yt-dlp now**. FFmpeg and QuickJS ship with the APK.
 - **Account-based link checks:** The native extractor skips those helpers for all attempts, including anonymous retries within the same account flow. Platform endpoints, CDNs and yt-dlp may still make network requests.
 - **Session storage:** Saved cookie jars are encrypted with Android Keystore AES-256-GCM. yt-dlp needs a temporary plaintext file in private cache; the app removes it after use and cleans up leftovers at startup. The native queue keeps sensitive request headers in memory only. Source URLs (including signed query parameters) can still appear in the native queue.
 
